@@ -51,9 +51,10 @@ List<SongChapter> parseChaptersFromDescription(String description) {
   final rawChapters = <SongChapter>[];
 
   // Regex matching timestamp format mm:ss and hh:mm:ss
-  // Mendukung: "00:00 Judul", "3:42 - Judul Lagu", "1:02:15 | Judul", "[03:45]", "(12:34)"
-  final timeRegex =
-      RegExp(r'(?:^|[\s\[\(])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[\s\]\)]|$)');
+  // Mendukung: "00:00 Judul", "3:42 - Judul Lagu", "03:45: Judul", "03:45-Judul", "1:02:15 | Judul", "[03:45]", "(12:34)"
+  final timeRegex = RegExp(
+    r'(?:^|[\s\[\(\.\-,•|])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?=[\s\]\)\-\–\—\:\|•\.,]|$)(?!:\d)',
+  );
 
   for (final rawLine in lines) {
     final line = rawLine.trim();
@@ -69,6 +70,7 @@ List<SongChapter> parseChaptersFromDescription(String description) {
     final hours = hoursStr != null ? int.tryParse(hoursStr) ?? 0 : 0;
     final minutes = minutesStr != null ? int.tryParse(minutesStr) ?? 0 : 0;
     final seconds = secondsStr != null ? int.tryParse(secondsStr) ?? 0 : 0;
+    if (seconds >= 60 || (hours > 0 && minutes >= 60)) continue;
 
     final positionMs = ((hours * 3600) + (minutes * 60) + seconds) * 1000;
 
@@ -271,6 +273,24 @@ class YouTubeServiceImpl implements YouTubeService {
     return probeStreamTotalBytes(
       url,
       headers,
+      tag: tag,
+      videoId: videoId,
+      httpClient: _httpClient,
+      logTag: 'YouTubeService',
+    );
+  }
+
+  Future<bool> _probeMidRangeSupport(
+    Uri url,
+    Map<String, String> headers,
+    int totalBytes, {
+    int? tag,
+    String? videoId,
+  }) {
+    return probeStreamMidRangeSupport(
+      url,
+      headers,
+      totalBytes,
       tag: tag,
       videoId: videoId,
       httpClient: _httpClient,
@@ -557,6 +577,12 @@ class YouTubeServiceImpl implements YouTubeService {
   static final List<({YoutubeApiClient client, String name, String userAgent})>
       streamClients = [
     (
+      client: YoutubeApiClient.ios,
+      name: 'ios',
+      userAgent:
+          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    ),
+    (
       client: YoutubeApiClient.androidSdkless,
       name: 'androidSdkless',
       userAgent:
@@ -575,12 +601,6 @@ class YouTubeServiceImpl implements YouTubeService {
           'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
     ),
     (
-      client: YoutubeApiClient.ios,
-      name: 'ios',
-      userAgent:
-          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    ),
-    (
       client: YoutubeApiClient.tv,
       name: 'tv',
       userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version,gzip(gfe)',
@@ -589,6 +609,72 @@ class YouTubeServiceImpl implements YouTubeService {
 
   static int findClientIndex(String clientName) {
     return streamClients.indexWhere((c) => c.name == clientName);
+  }
+
+  Future<({AudioStreamResult result, bool seekSupported})>
+      _buildAndVerifyStreamResult({
+    required Uri url,
+    required Map<String, String> headers,
+    required String clientName,
+    required int initialTotalBytes,
+    required String contentType,
+    required int tag,
+    required String codec,
+    required String videoId,
+  }) async {
+    var totalBytes = initialTotalBytes;
+    if (totalBytes <= 0) {
+      final probed = await _probeTotalBytes(
+        url,
+        headers,
+        tag: tag,
+        videoId: videoId,
+      );
+      if (probed != null && probed > 0) {
+        totalBytes = probed;
+      }
+    }
+    final seekSupported = await _probeMidRangeSupport(
+      url,
+      headers,
+      totalBytes,
+      tag: tag,
+      videoId: videoId,
+    );
+    return (
+      result: AudioStreamResult(
+        url: url,
+        headers: headers,
+        clientName: clientName,
+        totalBytes: totalBytes,
+        contentType: contentType,
+        tag: tag,
+        codec: codec,
+      ),
+      seekSupported: seekSupported,
+    );
+  }
+
+  Future<AudioStreamResult?> _pickSeekableMuxed(
+    StreamManifest manifest, {
+    required String streamFormat,
+    required String clientName,
+    required Map<String, String> headers,
+    required String videoId,
+  }) async {
+    if (manifest.muxed.isEmpty) return null;
+    final muxedStream = selectMuxedStreamByFormat(manifest.muxed, streamFormat);
+    final checked = await _buildAndVerifyStreamResult(
+      url: muxedStream.url,
+      headers: headers,
+      clientName: clientName,
+      initialTotalBytes: muxedStream.size.totalBytes,
+      contentType: 'audio/mp4',
+      tag: muxedStream.tag,
+      codec: muxedStream.audioCodec,
+      videoId: videoId,
+    );
+    return checked.seekSupported ? checked.result : null;
   }
 
   @override
@@ -618,6 +704,8 @@ class YouTubeServiceImpl implements YouTubeService {
 
     Object? lastError;
     final List<String> clientErrors = [];
+    AudioStreamResult? verifiedMuxedFallback;
+    AudioStreamResult? unseekableAudioFallback;
 
     for (final candidate in candidateClients) {
       final yt = YoutubeExplode();
@@ -631,67 +719,68 @@ class YouTubeServiceImpl implements YouTubeService {
               ytClients: [candidate.client],
             )
             .timeout(const Duration(seconds: 15));
-        // Prioritaskan stream audio-only (terutama Opus webm) sesuai format yang dipilih.
-        // Stream audio-only murni menghemat data 70-90% dibanding stream muxed yang menyertakan track video.
+        final headers = {'User-Agent': candidate.userAgent};
+
+        // Prioritaskan stream audio-only (terutama Opus webm) sesuai format yang dipilih,
+        // lalu verifikasi mid-range seekability agar seek / next chapter tidak kena 403 di >1 MB.
         final audioStreams = manifest.audioOnly;
         if (audioStreams.isNotEmpty) {
           final audioStream = selectStreamByFormat(audioStreams, streamFormat);
-          var totalBytes = audioStream.size.totalBytes;
-          if (totalBytes <= 0) {
-            final probed = await _probeTotalBytes(
-              audioStream.url,
-              {'User-Agent': candidate.userAgent},
-              tag: audioStream.tag,
-              videoId: videoId,
-            );
-            if (probed != null && probed > 0) {
-              totalBytes = probed;
-            }
-          }
           final contentType =
               audioStream.container.name == 'webm' ? 'audio/webm' : 'audio/mp4';
-          debugPrint(
-              'Berhasil me-resolve stream audio untuk videoId: $videoId '
-              'menggunakan ${candidate.name} (format: $streamFormat, container: ${audioStream.container.name}, codec: ${audioStream.audioCodec}, tag: ${audioStream.tag}, ${audioStream.bitrate.kiloBitsPerSecond} kbps, $totalBytes bytes)');
-          return AudioStreamResult(
+          final checked = await _buildAndVerifyStreamResult(
             url: audioStream.url,
-            headers: {'User-Agent': candidate.userAgent},
+            headers: headers,
             clientName: candidate.name,
-            totalBytes: totalBytes,
+            initialTotalBytes: audioStream.size.totalBytes,
             contentType: contentType,
             tag: audioStream.tag,
             codec: audioStream.audioCodec,
+            videoId: videoId,
           );
+          if (checked.seekSupported) {
+            debugPrint(
+                'Berhasil me-resolve stream audio seekable untuk videoId: $videoId '
+                'menggunakan ${candidate.name} (format: $streamFormat, container: ${audioStream.container.name}, codec: ${audioStream.audioCodec}, tag: ${audioStream.tag}, ${audioStream.bitrate.kiloBitsPerSecond} kbps, ${checked.result.totalBytes} bytes)');
+            return checked.result;
+          }
+
+          debugPrint(
+              '[YouTubeService] audioOnly itag=${audioStream.tag} (${candidate.name}) ditolak pada mid-range; memeriksa alternatif seekable...');
+          unseekableAudioFallback ??= checked.result;
+          verifiedMuxedFallback ??= await _pickSeekableMuxed(
+            manifest,
+            streamFormat: streamFormat,
+            clientName: candidate.name,
+            headers: headers,
+            videoId: videoId,
+          );
+          clientErrors.add(
+              '${candidate.name}: audioOnly itag=${audioStream.tag} menolak mid-range seek (403)');
+          continue;
         }
 
         // Fallback: Jika tidak ada audioOnly pada klien ini, gunakan stream progressive muxed
         if (manifest.muxed.isNotEmpty) {
           final muxedStream =
               selectMuxedStreamByFormat(manifest.muxed, streamFormat);
-          var totalBytes = muxedStream.size.totalBytes;
-          if (totalBytes <= 0) {
-            final probed = await _probeTotalBytes(
-              muxedStream.url,
-              {'User-Agent': candidate.userAgent},
-              tag: muxedStream.tag,
-              videoId: videoId,
-            );
-            if (probed != null && probed > 0) {
-              totalBytes = probed;
-            }
-          }
-          debugPrint(
-              'Berhasil me-resolve stream muxed (fallback) untuk videoId: $videoId '
-              'menggunakan ${candidate.name} (format: $streamFormat, tag: ${muxedStream.tag}, ${muxedStream.bitrate.kiloBitsPerSecond} kbps, $totalBytes bytes)');
-          return AudioStreamResult(
+          final checked = await _buildAndVerifyStreamResult(
             url: muxedStream.url,
-            headers: {'User-Agent': candidate.userAgent},
+            headers: headers,
             clientName: candidate.name,
-            totalBytes: totalBytes,
+            initialTotalBytes: muxedStream.size.totalBytes,
             contentType: 'audio/mp4',
             tag: muxedStream.tag,
             codec: muxedStream.audioCodec,
+            videoId: videoId,
           );
+          if (checked.seekSupported) {
+            debugPrint(
+                'Berhasil me-resolve stream muxed seekable untuk videoId: $videoId '
+                'menggunakan ${candidate.name} (format: $streamFormat, tag: ${muxedStream.tag}, ${muxedStream.bitrate.kiloBitsPerSecond} kbps, ${checked.result.totalBytes} bytes)');
+            return checked.result;
+          }
+          verifiedMuxedFallback ??= checked.result;
         }
 
         clientErrors.add('${candidate.name}: Manifest kosong (tidak ada audioOnly maupun muxed)');
@@ -705,9 +794,14 @@ class YouTubeServiceImpl implements YouTubeService {
       }
     }
 
-    // Fallback penyelamat: jika semua klien audioOnly gagal me-resolve,
-    // ambil stream progressive muxed (itag 18) yang memiliki ratebypass=yes
-    // agar lagu tetap BUNYI dan tidak crash bagi user.
+    if (verifiedMuxedFallback != null) {
+      debugPrint(
+          '[YouTubeService] Menggunakan muxed seekable fallback (${verifiedMuxedFallback.clientName}, tag: ${verifiedMuxedFallback.tag}) untuk videoId: $videoId');
+      return verifiedMuxedFallback;
+    }
+
+    // Fallback penyelamat: jika semua klien audioOnly gagal me-resolve atau terblokir saat seek,
+    // ambil stream progressive muxed (itag 18) yang biasanya tetap mendukung seek penuh.
     final ytFallback = YoutubeExplode();
     try {
       final manifest = await ytFallback.videos.streamsClient
@@ -720,13 +814,14 @@ class YouTubeServiceImpl implements YouTubeService {
       if (manifest.muxed.isNotEmpty) {
         final muxed = selectMuxedStreamByFormat(manifest.muxed, streamFormat);
         var totalBytes = muxed.size.totalBytes;
+        final headers = {
+          'User-Agent':
+              'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip'
+        };
         if (totalBytes <= 0) {
           final probed = await _probeTotalBytes(
             muxed.url,
-            {
-              'User-Agent':
-                  'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip'
-            },
+            headers,
             tag: muxed.tag,
             videoId: videoId,
           );
@@ -738,25 +833,28 @@ class YouTubeServiceImpl implements YouTubeService {
             'Fallback muxed berhasil untuk videoId: $videoId (tag: ${muxed.tag}, $totalBytes bytes)');
         return AudioStreamResult(
           url: muxed.url,
-          headers: {
-            'User-Agent':
-                'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip'
-          },
+          headers: headers,
           clientName: 'androidSdkless-muxed-fallback',
           totalBytes: totalBytes,
           contentType: 'audio/mp4',
+          tag: muxed.tag,
+          codec: muxed.audioCodec,
         );
+      }
+      if (unseekableAudioFallback != null) {
+        return unseekableAudioFallback;
       }
       if (manifest.audioOnly.isNotEmpty) {
         final audio = selectStreamByFormat(manifest.audioOnly, streamFormat);
         var totalBytes = audio.size.totalBytes;
+        final headers = {
+          'User-Agent':
+              'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip'
+        };
         if (totalBytes <= 0) {
           final probed = await _probeTotalBytes(
             audio.url,
-            {
-              'User-Agent':
-                  'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip'
-            },
+            headers,
             tag: audio.tag,
             videoId: videoId,
           );
@@ -766,18 +864,20 @@ class YouTubeServiceImpl implements YouTubeService {
         }
         return AudioStreamResult(
           url: audio.url,
-          headers: {
-            'User-Agent':
-                'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip'
-          },
+          headers: headers,
           clientName: 'androidSdkless-audio-fallback',
           totalBytes: totalBytes,
           contentType:
               audio.container.name == 'webm' ? 'audio/webm' : 'audio/mp4',
+          tag: audio.tag,
+          codec: audio.audioCodec,
         );
       }
       clientErrors.add('androidSdkless-fallback: Manifest kosong');
     } catch (e) {
+      if (unseekableAudioFallback != null) {
+        return unseekableAudioFallback;
+      }
       clientErrors.add('androidSdkless-fallback: $e');
       lastError ??= e;
     } finally {
@@ -811,6 +911,8 @@ class YouTubeServiceImpl implements YouTubeService {
 
     Object? lastError;
     final List<String> clientErrors = [];
+    AudioStreamResult? verifiedMuxedFallback;
+    AudioStreamResult? unseekableNonOpusFallback;
 
     for (final candidate in candidateClients) {
       final yt = YoutubeExplode();
@@ -824,6 +926,7 @@ class YouTubeServiceImpl implements YouTubeService {
               ytClients: [candidate.client],
             )
             .timeout(const Duration(seconds: 15));
+        final headers = {'User-Agent': candidate.userAgent};
 
         final audioStreams = manifest.audioOnly;
         final nonOpus = audioStreams.where((s) => !_isOpusStream(s)).toList();
@@ -835,62 +938,54 @@ class YouTubeServiceImpl implements YouTubeService {
             return b.bitrate.compareTo(a.bitrate);
           });
           final selected = nonOpus.first;
-          var totalBytes = selected.size.totalBytes;
-          if (totalBytes <= 0) {
-            final probed = await _probeTotalBytes(
-              selected.url,
-              {'User-Agent': candidate.userAgent},
-              tag: selected.tag,
-              videoId: videoId,
-            );
-            if (probed != null && probed > 0) {
-              totalBytes = probed;
-            }
-          }
           final contentType =
               selected.container.name == 'webm' ? 'audio/webm' : 'audio/mp4';
-          debugPrint(
-              'Berhasil me-resolve non-Opus audio untuk videoId: $videoId '
-              'menggunakan ${candidate.name} (container: ${selected.container.name}, codec: ${selected.audioCodec}, tag: ${selected.tag}, ${selected.bitrate.kiloBitsPerSecond} kbps, $totalBytes bytes)');
-          return AudioStreamResult(
+          final checked = await _buildAndVerifyStreamResult(
             url: selected.url,
-            headers: {'User-Agent': candidate.userAgent},
+            headers: headers,
             clientName: candidate.name,
-            totalBytes: totalBytes,
+            initialTotalBytes: selected.size.totalBytes,
             contentType: contentType,
             tag: selected.tag,
             codec: selected.audioCodec,
+            videoId: videoId,
           );
+          if (checked.seekSupported) {
+            debugPrint(
+                'Berhasil me-resolve non-Opus audio seekable untuk videoId: $videoId '
+                'menggunakan ${candidate.name} (container: ${selected.container.name}, codec: ${selected.audioCodec}, tag: ${selected.tag}, ${selected.bitrate.kiloBitsPerSecond} kbps, ${checked.result.totalBytes} bytes)');
+            return checked.result;
+          }
+
+          debugPrint(
+              '[YouTubeService] non-Opus itag=${selected.tag} (${candidate.name}) ditolak pada mid-range; mencari fallback seekable...');
+          unseekableNonOpusFallback ??= checked.result;
+          verifiedMuxedFallback ??= await _pickSeekableMuxed(
+            manifest,
+            streamFormat: 'Tertinggi',
+            clientName: candidate.name,
+            headers: headers,
+            videoId: videoId,
+          );
+          clientErrors.add(
+              '${candidate.name}: non-Opus itag=${selected.tag} menolak mid-range seek (403)');
+          continue;
         }
 
         if (manifest.muxed.isNotEmpty) {
-          final muxedList = manifest.muxed.toList();
-          muxedList.sort((a, b) => b.bitrate.compareTo(a.bitrate));
-          final selected = muxedList.first;
-          var totalBytes = selected.size.totalBytes;
-          if (totalBytes <= 0) {
-            final probed = await _probeTotalBytes(
-              selected.url,
-              {'User-Agent': candidate.userAgent},
-              tag: selected.tag,
-              videoId: videoId,
-            );
-            if (probed != null && probed > 0) {
-              totalBytes = probed;
-            }
-          }
-          debugPrint(
-              'Berhasil me-resolve muxed non-Opus (fallback) untuk videoId: $videoId '
-              'menggunakan ${candidate.name} (tag: ${selected.tag}, ${selected.bitrate.kiloBitsPerSecond} kbps, $totalBytes bytes)');
-          return AudioStreamResult(
-            url: selected.url,
-            headers: {'User-Agent': candidate.userAgent},
+          final muxed = await _pickSeekableMuxed(
+            manifest,
+            streamFormat: 'Tertinggi',
             clientName: candidate.name,
-            totalBytes: totalBytes,
-            contentType: 'audio/mp4',
-            tag: selected.tag,
-            codec: selected.audioCodec,
+            headers: headers,
+            videoId: videoId,
           );
+          if (muxed != null) {
+            debugPrint(
+                'Berhasil me-resolve muxed non-Opus (fallback) untuk videoId: $videoId '
+                'menggunakan ${candidate.name} (tag: ${muxed.tag}, ${muxed.totalBytes} bytes)');
+            return muxed;
+          }
         }
 
         clientErrors.add('${candidate.name}: Tidak ada stream non-Opus');
@@ -902,6 +997,15 @@ class YouTubeServiceImpl implements YouTubeService {
       } finally {
         yt.close();
       }
+    }
+
+    if (verifiedMuxedFallback != null) {
+      debugPrint(
+          '[YouTubeService] Menggunakan muxed seekable non-Opus fallback (${verifiedMuxedFallback.clientName}, tag: ${verifiedMuxedFallback.tag}) untuk videoId: $videoId');
+      return verifiedMuxedFallback;
+    }
+    if (unseekableNonOpusFallback != null) {
+      return unseekableNonOpusFallback;
     }
 
     throw AppException(
@@ -923,10 +1027,11 @@ class YouTubeServiceImpl implements YouTubeService {
       if (cached is Map) {
         final fetchedAt = cached['fetchedAt'] as int?;
         final rawChapters = cached['chapters'];
+        final cacheVer = cached['v'] as int?;
         if (fetchedAt != null && rawChapters is List) {
           final isExpired = DateTime.now().millisecondsSinceEpoch - fetchedAt >
               24 * 3600 * 1000;
-          if (!isExpired) {
+          if (!isExpired && (rawChapters.isNotEmpty || cacheVer == 2)) {
             return rawChapters
                 .whereType<Map>()
                 .map((m) => SongChapter.fromMap(m))
@@ -947,6 +1052,7 @@ class YouTubeServiceImpl implements YouTubeService {
       if (Hive.isBoxOpen(BOX_SONG_CHAPTERS)) {
         final box = Hive.box(BOX_SONG_CHAPTERS);
         await box.put(cleanId, {
+          'v': 2,
           'fetchedAt': DateTime.now().millisecondsSinceEpoch,
           'chapters': chapters.map((c) => c.toMap()).toList(),
         });

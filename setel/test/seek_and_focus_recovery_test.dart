@@ -4,6 +4,7 @@ import 'package:audio_session/audio_session.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart' as ja;
+import 'package:setel/core/errors.dart';
 import 'package:setel/models/song.dart';
 import 'package:setel/models/song_chapter.dart';
 import 'package:setel/services/audio_handler.dart';
@@ -712,6 +713,165 @@ void main() {
       expect(mockPlayer.setAudioSourceCallCount, 2);
       expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(minutes: 55));
       expect(mockPlayer.playing, isTrue);
+    });
+
+    test('ProcessingState.completed saat seek tengah lagu memicu seek recovery & tidak lompat ke lagu lain', () async {
+      const nextTrack = Song(
+        videoId: 'next_track_q',
+        title: 'Lagu Berikutnya',
+        artist: 'Artist 2',
+        durationMs: 200000,
+        thumbnailUrl: '',
+      );
+      PlayerState? latestState;
+      final sub = playerService.playerState.listen((s) => latestState = s);
+      addTearDown(sub.cancel);
+
+      await playerService.playQueue([compilationSong, nextTrack]);
+      mockPlayer.emitState(playing: true);
+      mockPlayer.setMockDuration(const Duration(minutes: 60));
+
+      mockPlayer.onSeek = (pos) {
+        // Simulasikan ExoPlayer masuk STATE_ENDED prematur tepat setelah seek ke 30m
+        mockPlayer.setMockPosition(const Duration(minutes: 60));
+        mockPlayer.emitProcessingState(ja.ProcessingState.completed);
+        return Completer<void>().future;
+      };
+
+      await playerService.seek(const Duration(minutes: 30));
+      await pumpEventQueue();
+
+      expect(latestState?.currentSong?.videoId, compilationSong.videoId);
+      expect(mockPlayer.setAudioSourceCallCount, 2);
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(minutes: 30));
+      expect(mockPlayer.playing, isTrue);
+      expect(playerService.playbackError, isNull);
+    });
+
+    test('error playbackEvent saat seek aktif ditangani 1x oleh seek tanpa _handlePlaybackError auto-skip queue', () async {
+      const nextTrack = Song(
+        videoId: 'next_track_2',
+        title: 'Lagu Berikutnya 2',
+        artist: 'Artist 2',
+        durationMs: 200000,
+        thumbnailUrl: '',
+      );
+      PlayerState? latestState;
+      final sub = playerService.playerState.listen((s) => latestState = s);
+      addTearDown(sub.cancel);
+
+      await playerService.playQueue([compilationSong, nextTrack]);
+      mockPlayer.emitState(playing: true);
+
+      mockPlayer.onSeek = (pos) {
+        // Simulasikan native error pada stream bersamaan dengan seek hang
+        mockPlayer.emitPlaybackError(PlatformException(code: '0', message: 'Source error 403'));
+        return Completer<void>().future;
+      };
+
+      await playerService.seek(const Duration(minutes: 20));
+      await pumpEventQueue();
+
+      // Tetap di compilationSong dan recovery dijalankan tepat 1x oleh seek()
+      expect(latestState?.currentSong?.videoId, compilationSong.videoId);
+      expect(mockPlayer.setAudioSourceCallCount, 2);
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(minutes: 20));
+      expect(mockPlayer.playing, isTrue);
+    });
+
+    test('double tap next() cepat pada kompilasi berpindah Bab 0 -> 1 -> 2 secara berurutan', () async {
+      youTubeService.onGetChapters = (_) async => const [
+        SongChapter(title: 'Bab 1', positionMs: 0),
+        SongChapter(title: 'Bab 2', positionMs: 300000),
+        SongChapter(title: 'Bab 3', positionMs: 600000),
+      ];
+      PlayerState? latestState;
+      final sub = playerService.playerState.listen((s) => latestState = s);
+      addTearDown(sub.cancel);
+
+      await playerService.playSong(compilationSong);
+      await pumpEventQueue();
+
+      final seek1Gate = Completer<void>();
+      mockPlayer.onSeek = (pos) async {
+        if (pos == const Duration(milliseconds: 300000) && !seek1Gate.isCompleted) {
+          await seek1Gate.future;
+        }
+        mockPlayer.setMockPosition(pos);
+      };
+
+      final next1Future = playerService.next();
+      await pumpEventQueue();
+      final next2Future = playerService.next();
+      seek1Gate.complete();
+
+      await Future.wait([next1Future, next2Future]);
+      await pumpEventQueue();
+
+      expect(mockPlayer.lastSeekPosition, const Duration(milliseconds: 600000));
+      expect(latestState?.chapterIndex, 2);
+    });
+
+    test('kompilasi dengan durationMs awal 0 otomatis memuat chapters saat durationStream tiba > 10m', () async {
+      const unknownDurComp = Song(
+        videoId: 'comp_unknown_dur',
+        title: 'Kompilasi Tanpa Durasi Awal',
+        artist: 'Channel',
+        durationMs: 0,
+        thumbnailUrl: '',
+      );
+      youTubeService.onGetChapters = (_) async => const [
+        SongChapter(title: 'Bab A', positionMs: 0),
+        SongChapter(title: 'Bab B', positionMs: 300000),
+      ];
+      PlayerState? latestState;
+      final sub = playerService.playerState.listen((s) => latestState = s);
+      addTearDown(sub.cancel);
+
+      await playerService.playSong(unknownDurComp);
+      await pumpEventQueue();
+      expect(latestState?.chapters, isEmpty);
+
+      mockPlayer.setMockDuration(const Duration(minutes: 45));
+      await pumpEventQueue();
+
+      expect(latestState?.chapters.length, 2);
+      expect(latestState?.chapterIndex, 0);
+    });
+
+    test('seek recovery merotasi clientStartIndex saat stream awal ditolak 403', () async {
+      final requestedIndices = <int>[];
+      youTubeService.onResolveStreamUrl = (videoId, {int clientStartIndex = 0}) async {
+        requestedIndices.add(clientStartIndex);
+        return AudioStreamResult(
+          url: Uri.parse('https://example.com/audio_$clientStartIndex.m4a'),
+          headers: {},
+          totalBytes: 2000000,
+          contentType: 'audio/mp4',
+          codec: 'mp4a.40.2',
+          clientName: 'androidSdkless',
+        );
+      };
+
+      await playerService.playSong(compilationSong);
+      mockPlayer.emitState(playing: true);
+
+      YouTubeAudioSource.lastChunkError = ChunkErrorInfo(
+        videoId: compilationSong.videoId,
+        statusCode: 403,
+        range: '1500000-2024287',
+        clientName: 'androidSdkless',
+      );
+      mockPlayer.onSeek = (_) async {
+        throw PlatformException(code: '0', message: 'Source error 403');
+      };
+
+      await playerService.seek(const Duration(minutes: 15));
+
+      final androidSdklessIdx = YouTubeServiceImpl.findClientIndex('androidSdkless');
+      final expectedRotated = (androidSdklessIdx + 1) % YouTubeServiceImpl.streamClients.length;
+      expect(requestedIndices, [0, expectedRotated]);
+      expect(playerService.playbackError, isNull);
     });
   });
 }

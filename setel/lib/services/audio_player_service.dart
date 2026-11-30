@@ -162,19 +162,37 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   Song? _currentlyCachingSong;
   String? _playbackError;
   bool _isRecoveringPlayback = false;
+  Completer<void>? _activeRecoveryCompleter;
   int _recoveryAttempts = 0;
   int _consecutiveFailures = 0;
   bool _hasSuccessfulPlayThisSession = false;
   int? _activeStreamTotalBytes;
   bool _activeStreamIsOpus = false;
+  String _activeStreamClientName = '';
   bool _pausedByUser = false;
   bool _hasActiveSource = false;
   ProcessingState? _lastKnownProcessingState;
   bool _completedTrackPendingReplay = false;
+  String? _chaptersCheckedVideoId;
   Duration _lastKnownPosition = Duration.zero;
   Duration? _pendingSeekTarget;
+  int _seekGeneration = 0;
   DateTime? _lastRecoverySuccessTime;
   final Duration _seekTimeout;
+
+  void _beginRecovery() {
+    _isRecoveringPlayback = true;
+    _activeRecoveryCompleter = Completer<void>();
+  }
+
+  void _endRecovery() {
+    _isRecoveringPlayback = false;
+    final completer = _activeRecoveryCompleter;
+    _activeRecoveryCompleter = null;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
+  }
 
   StreamSubscription<AudioInterruptionEvent>? _interruptionSub;
   bool _pausedByFocusInterruption = false;
@@ -227,20 +245,53 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       clientName: streamInfo.clientName,
       isOpus: streamInfo.isOpus,
       onReResolveUrl: ({bool fallbackNonOpus = false}) async {
+        final idx = YouTubeServiceImpl.findClientIndex(streamInfo.clientName);
+        final blockedBy403 =
+            YouTubeAudioSource.lastChunkError?.statusCode == 403;
+        final nextStartIndex = (blockedBy403 && idx >= 0)
+            ? (idx + 1) % YouTubeServiceImpl.streamClients.length
+            : 0;
         if (fallbackNonOpus) {
           final nonOpus = await _youTubeService.resolveNonOpusStream(
             song.videoId,
-            clientStartIndex: 0,
+            clientStartIndex: nextStartIndex,
           );
           return (url: nonOpus.url, headers: nonOpus.headers, totalBytes: nonOpus.totalBytes);
         }
         final reStream = await _youTubeService.resolveStreamUrl(
           song.videoId,
-          clientStartIndex: 0,
+          clientStartIndex: nextStartIndex,
         );
         return (url: reStream.url, headers: reStream.headers, totalBytes: reStream.totalBytes);
       },
     );
+  }
+
+  void _loadChaptersForSong(Song song, {int fallbackDurationMs = 0}) {
+    final effectiveDurationMs =
+        song.durationMs > 0 ? song.durationMs : fallbackDurationMs;
+    if (effectiveDurationMs <= 600000) return;
+    if (_chaptersCheckedVideoId == song.videoId) return;
+    _chaptersCheckedVideoId = song.videoId;
+
+    unawaited(_youTubeService.getChapters(song.videoId).then((ch) {
+      if (_currentSong?.videoId == song.videoId && ch.isNotEmpty) {
+        final maxMs = _player.duration?.inMilliseconds ?? effectiveDurationMs;
+        final validChapters = ch
+            .where((c) =>
+                c.positionMs >= 0 && (maxMs <= 0 || c.positionMs < maxMs))
+            .toList();
+        if (validChapters.isNotEmpty) {
+          _chapters = validChapters;
+          final currentPos = _pendingSeekTarget ??
+              (_player.position > Duration.zero
+                  ? _player.position
+                  : _lastKnownPosition);
+          _chapterIndex = _findChapterIndex(currentPos, _chapters);
+          _emitState();
+        }
+      }
+    }).catchError((_) {}));
   }
 
   int _findChapterIndex(Duration pos, List<SongChapter> chapters) {
@@ -345,7 +396,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                 final song = _currentSong;
                 if (song == null) return;
                 final targetPos = _player.position;
-                _isRecoveringPlayback = true;
+                _beginRecovery();
                 debugPrint(
                     '[AudioPlayerService] FOCUS: recovery dimulai untuk videoId: ${song.videoId} pada posisi: $targetPos');
                 try {
@@ -361,6 +412,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                       await _player.play();
                       _activeStreamIsOpus = stream.isOpus;
                       _activeStreamTotalBytes = stream.totalBytes;
+                      _activeStreamClientName = stream.clientName;
                       _hasActiveSource = true;
                       _lastKnownProcessingState = ProcessingState.ready;
                       if (targetPos > Duration.zero) {
@@ -385,6 +437,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                         );
                         _activeStreamIsOpus = stream.isOpus;
                         _activeStreamTotalBytes = stream.totalBytes;
+                        _activeStreamClientName = stream.clientName;
                         audioSource = _createAudioSource(song, stream);
                       } else {
                         debugPrint(
@@ -395,6 +448,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                         );
                         _activeStreamIsOpus = stream.isOpus;
                         _activeStreamTotalBytes = stream.totalBytes;
+                        _activeStreamClientName = stream.clientName;
                         audioSource = _createAudioSource(song, stream);
                       }
                     }
@@ -407,7 +461,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                       'Pemutaran terhenti oleh notifikasi lain dan tidak bisa dilanjutkan otomatis. Tekan play untuk mencoba lagi.';
                   _emitState();
                 } finally {
-                  _isRecoveringPlayback = false;
+                  _endRecovery();
                 }
               }
             }
@@ -469,6 +523,10 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     });
 
     _durationSub = _player.durationStream.listen((dur) {
+      final song = _currentSong;
+      if (song != null && dur != null && dur.inMilliseconds > 600000) {
+        _loadChaptersForSong(song, fallbackDurationMs: dur.inMilliseconds);
+      }
       _emitState();
     });
 
@@ -650,6 +708,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         '[AudioPlayerService] track error: videoId: ${song?.videoId}, title: ${song?.title}, position: $currentPos, error: $error\n$stackTrace');
 
     if (song == null) return;
+    if (_pendingSeekTarget != null) {
+      debugPrint(
+          '[AudioPlayerService] RECOVERY-SKIP: _handlePlaybackError dilewati karena seek($_pendingSeekTarget) sedang aktif menangani error');
+      return;
+    }
     if (_isRecoveringPlayback) {
       debugPrint(
           '[AudioPlayerService] RECOVERY-SKIP: _handlePlaybackError dilewati karena recovery lain sedang berjalan');
@@ -665,7 +728,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
 
     if (_recoveryAttempts < 1) {
       _recoveryAttempts++;
-      _isRecoveringPlayback = true;
+      _beginRecovery();
       debugPrint(
           '[AudioPlayerService] Mencoba auto-resume pemutaran untuk videoId: ${song.videoId} pada posisi $currentPos...');
       try {
@@ -681,6 +744,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             await _player.play();
             _activeStreamIsOpus = stream.isOpus;
             _activeStreamTotalBytes = stream.totalBytes;
+            _activeStreamClientName = stream.clientName;
             _hasActiveSource = true;
             _lastKnownProcessingState = ProcessingState.ready;
             if (currentPos > Duration.zero) {
@@ -705,6 +769,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
               );
               _activeStreamIsOpus = stream.isOpus;
               _activeStreamTotalBytes = stream.totalBytes;
+              _activeStreamClientName = stream.clientName;
               audioSource = _createAudioSource(song, stream);
             } else {
               debugPrint(
@@ -715,6 +780,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
               );
               _activeStreamIsOpus = stream.isOpus;
               _activeStreamTotalBytes = stream.totalBytes;
+              _activeStreamClientName = stream.clientName;
               audioSource = _createAudioSource(song, stream);
             }
           }
@@ -723,7 +789,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         debugPrint(
             '[AudioPlayerService] Auto-resume gagal untuk videoId: ${song.videoId}: $recoveryErr');
       } finally {
-        _isRecoveringPlayback = false;
+        _endRecovery();
       }
     }
 
@@ -785,10 +851,14 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   void _emitState() {
     if (_stateController.isClosed) return;
 
+    final fallbackDuration =
+        (_currentSong != null && _currentSong!.durationMs > 0)
+            ? Duration(milliseconds: _currentSong!.durationMs)
+            : Duration.zero;
     final state = PlayerState(
       isPlaying: _player.playing,
       position: _player.position,
-      duration: _player.duration ?? Duration.zero,
+      duration: _player.duration ?? fallbackDuration,
       currentSong: _currentSong,
       queue: List.unmodifiable(_queue),
       shuffle: _shuffle,
@@ -812,6 +882,17 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           (song != null && song.durationMs > 0
               ? Duration(milliseconds: song.durationMs)
               : Duration.zero);
+
+      // Bila seek sedang berlangsung ke target yang bukan akhir lagu,
+      // state completed berasal dari seek/EOF sementara — serahkan pemulihan ke seek().
+      if (!fromUserSeekEnd && _pendingSeekTarget != null) {
+        if (dur == Duration.zero ||
+            _pendingSeekTarget! < dur - const Duration(seconds: 5)) {
+          debugPrint(
+              '[AudioPlayerService] TRACK-END diabaikan karena seek($_pendingSeekTarget) sedang aktif (dur=$dur)');
+          return;
+        }
+      }
       final completedEarly = !fromUserSeekEnd &&
           dur > Duration.zero &&
           (pos < dur * 0.9 ||
@@ -966,30 +1047,16 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     YouTubeAudioSource.resetLastChunkError();
 
     // Reset chapter state untuk lagu baru
+    _seekGeneration++;
+    _pendingSeekTarget = null;
     _chapters = [];
     _chapterIndex = -1;
+    _chaptersCheckedVideoId = null;
+    _activeStreamClientName = '';
     _emitState();
 
     // Jika lagu merupakan kompilasi (>10 menit), muat chapters secara lazy (dari cache/box dulu)
-    if (song.durationMs > 600000) {
-      unawaited(_youTubeService.getChapters(song.videoId).then((ch) {
-        if (_currentSong?.videoId == song.videoId && ch.isNotEmpty) {
-          final validChapters = ch
-              .where((c) =>
-                  c.positionMs >= 0 &&
-                  (song.durationMs <= 0 || c.positionMs < song.durationMs))
-              .toList();
-          if (validChapters.isNotEmpty) {
-            _chapters = validChapters;
-            final currentPos = _player.position > Duration.zero
-                ? _player.position
-                : _lastKnownPosition;
-            _chapterIndex = _findChapterIndex(currentPos, _chapters);
-            _emitState();
-          }
-        }
-      }).catchError((_) {}));
-    }
+    _loadChaptersForSong(song);
 
     // 1. Perbarui AudioService MediaItem
     _audioHandler.setMediaItemInfo(
@@ -1067,6 +1134,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         activeStream = stream;
         _activeStreamIsOpus = stream.isOpus;
         _activeStreamTotalBytes = stream.totalBytes;
+        _activeStreamClientName = stream.clientName;
 
         var audioSource = _createAudioSource(song, stream);
 
@@ -1096,6 +1164,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                   activeStream = stream;
                   _activeStreamIsOpus = stream.isOpus;
                   _activeStreamTotalBytes = stream.totalBytes;
+                  _activeStreamClientName = stream.clientName;
                   audioSource = _createAudioSource(song, stream);
                   continue;
                 } catch (fallbackErr) {
@@ -1114,6 +1183,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                   activeStream = stream;
                   _activeStreamIsOpus = stream.isOpus;
                   _activeStreamTotalBytes = stream.totalBytes;
+                  _activeStreamClientName = stream.clientName;
                   audioSource = _createAudioSource(song, stream);
                   continue;
                 } catch (retryErr) {
@@ -1285,15 +1355,22 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     }
 
     // Bila ada chapters dan belum di chapter terakhir, lompat ke chapter berikutnya (hanya untuk next manual dari user)
-    if (!fromAutoSkip && _chapters.isNotEmpty && _chapterIndex < _chapters.length - 1) {
-      final nextChapter = _chapters[_chapterIndex + 1];
-      await seek(Duration(milliseconds: nextChapter.positionMs));
-      if (!_player.playing && !_pausedByUser && _currentSong != null) {
-        try {
-          await _player.play();
-        } catch (_) {}
+    if (!fromAutoSkip && _chapters.isNotEmpty) {
+      final currentChapterIdx = _pendingSeekTarget != null
+          ? _findChapterIndex(_pendingSeekTarget!, _chapters)
+          : (_chapterIndex >= 0
+              ? _chapterIndex
+              : _findChapterIndex(_player.position, _chapters));
+      if (currentChapterIdx < _chapters.length - 1) {
+        final nextChapter = _chapters[currentChapterIdx + 1];
+        await seek(Duration(milliseconds: nextChapter.positionMs));
+        if (!_player.playing && !_pausedByUser && _currentSong != null) {
+          try {
+            await _player.play();
+          } catch (_) {}
+        }
+        return;
       }
-      return;
     }
 
     if (_shuffle && _queue.length > 1) {
@@ -1337,17 +1414,22 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     // bila chapterIndex > 0 -> mundur satu chapter
     // bila chapterIndex == 0: jika posisi saat ini > 3 detik, lompat ke awal track (0);
     // jika <= 3 detik, lanjut ke lagu sebelumnya di antrean (perilaku lama).
-    if (_chapters.isNotEmpty && _chapterIndex > 0) {
-      final prevChapter = _chapters[_chapterIndex - 1];
-      await seek(Duration(milliseconds: prevChapter.positionMs));
-      if (!_player.playing && !_pausedByUser && _currentSong != null) {
-        try {
-          await _player.play();
-        } catch (_) {}
-      }
-      return;
-    } else if (_chapters.isNotEmpty && _chapterIndex == 0) {
-      if (_player.position > const Duration(seconds: 3)) {
+    if (_chapters.isNotEmpty) {
+      final currentChapterIdx = _pendingSeekTarget != null
+          ? _findChapterIndex(_pendingSeekTarget!, _chapters)
+          : (_chapterIndex >= 0
+              ? _chapterIndex
+              : _findChapterIndex(_player.position, _chapters));
+      if (currentChapterIdx > 0) {
+        final prevChapter = _chapters[currentChapterIdx - 1];
+        await seek(Duration(milliseconds: prevChapter.positionMs));
+        if (!_player.playing && !_pausedByUser && _currentSong != null) {
+          try {
+            await _player.play();
+          } catch (_) {}
+        }
+        return;
+      } else if (_player.position > const Duration(seconds: 3)) {
         await seek(Duration.zero);
         return;
       }
@@ -1365,7 +1447,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   }
 
   /// Menjalankan `_player.seek(position)` sambil mengawasi error stream, state idle
-  /// (jika native player ter-dispose akibat error), dan timeout agar tidak hang.
+  /// atau completed prematur (jika native player gagal / EOF saat seek), dan timeout agar tidak hang.
   Future<void> _seekWithGuard(Duration position) async {
     final completer = Completer<void>();
 
@@ -1387,6 +1469,19 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             code: '0',
             message: 'Player entered idle during seek',
           ));
+        } else if (state.processingState == ProcessingState.completed) {
+          final dur = _player.duration ??
+              (_currentSong != null && _currentSong!.durationMs > 0
+                  ? Duration(milliseconds: _currentSong!.durationMs)
+                  : null);
+          if (dur == null ||
+              dur <= const Duration(seconds: 5) ||
+              position < dur - const Duration(seconds: 5)) {
+            failWith(PlatformException(
+              code: '0',
+              message: 'Player entered completed prematurely during seek',
+            ));
+          }
         }
       },
       onError: (Object err, StackTrace st) => failWith(err, st),
@@ -1445,10 +1540,13 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     int attempt,
   ) async {
     final audioSource = _createAudioSource(song, stream);
+    _pausedByUser = false;
+    _completedTrackPendingReplay = false;
     await _player.setAudioSource(audioSource, initialPosition: position);
     await _player.play();
     _activeStreamIsOpus = stream.isOpus;
     _activeStreamTotalBytes = stream.totalBytes;
+    _activeStreamClientName = stream.clientName;
     _hasActiveSource = true;
     _lastKnownProcessingState = ProcessingState.ready;
     debugPrint('[AudioPlayerService] SEEK-RECOVERY attempt=$attempt result=ok');
@@ -1469,8 +1567,18 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     debugPrint(
         '[AudioPlayerService] SEEK from=$posFrom to=$position duration=$dur videoId=${song?.videoId}');
 
+    final mySeekGen = ++_seekGeneration;
     _pendingSeekTarget = position;
     try {
+      if (song != null && _lastKnownProcessingState == ProcessingState.loading) {
+        try {
+          await _player.playerStateStream
+              .firstWhere((s) => s.processingState != ProcessingState.loading)
+              .timeout(const Duration(seconds: 8));
+        } catch (_) {}
+      }
+      if (_seekGeneration != mySeekGen) return;
+
       if (song != null &&
           (!_hasActiveSource ||
               _lastKnownProcessingState == ProcessingState.idle)) {
@@ -1481,10 +1589,20 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       }
 
       await _seekWithGuard(position);
+      if (_seekGeneration != mySeekGen) {
+        debugPrint(
+            '[AudioPlayerService] SEEK-SUPERSEDED target=$position oleh seek lebih baru');
+        return;
+      }
       debugPrint('[AudioPlayerService] SEEK-OK position=$position');
       _onSeekSucceeded(position);
       return;
     } catch (e) {
+      if (_seekGeneration != mySeekGen) {
+        debugPrint(
+            '[AudioPlayerService] SEEK-FAIL diabaikan karena sudah digantikan seek lebih baru ($e)');
+        return;
+      }
       debugPrint('[AudioPlayerService] SEEK-FAIL stage=player-seek error=$e');
 
       // Bila posisi yang diminta memang sudah di 2 detik terakhir lagu -> perlakukan sebagai akhir lagu
@@ -1525,13 +1643,20 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         }
       }
 
-      // 1C Guard: cek apakah recovery lain sedang berjalan
+      // 1C Guard: tunggu recovery lain selesai penuh (hingga 20s) sebelum memulai recovery seek baru
       if (_isRecoveringPlayback) {
         debugPrint(
             '[AudioPlayerService] RECOVERY-SKIP: recovery seek menunggu recovery yang sedang berjalan...');
-        final waitDeadline = DateTime.now().add(const Duration(seconds: 5));
-        while (_isRecoveringPlayback && DateTime.now().isBefore(waitDeadline)) {
-          await Future.delayed(const Duration(milliseconds: 100));
+        final completer = _activeRecoveryCompleter;
+        if (completer != null) {
+          try {
+            await completer.future.timeout(const Duration(seconds: 20));
+          } catch (_) {}
+        } else {
+          final waitDeadline = DateTime.now().add(const Duration(seconds: 20));
+          while (_isRecoveringPlayback && DateTime.now().isBefore(waitDeadline)) {
+            await Future.delayed(const Duration(milliseconds: 100));
+          }
         }
         if (_player.playing && _playbackError == null) {
           final effectivePos = _player.position > Duration.zero
@@ -1556,39 +1681,60 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         throw AppException('Gagal mempercepat lagu: $e', e);
       }
 
-      _isRecoveringPlayback = true;
+      _beginRecovery();
       try {
         int attempt = 1;
         AudioStreamResult? stream;
+        final blockedIdx =
+            YouTubeServiceImpl.findClientIndex(_activeStreamClientName);
+        final firstStartIdx =
+            (YouTubeAudioSource.lastChunkError?.statusCode == 403 &&
+                    blockedIdx >= 0)
+                ? (blockedIdx + 1) % YouTubeServiceImpl.streamClients.length
+                : 0;
+        try {
+          await _player.stop();
+        } catch (_) {}
         try {
           stream = await _youTubeService.resolveStreamUrl(
             song.videoId,
-            clientStartIndex: 0,
+            clientStartIndex: firstStartIdx,
           );
+          if (_seekGeneration != mySeekGen) return;
           await _loadRecoveredSeekStream(song, stream, position, attempt);
           return;
         } catch (recoverAttempt1Err) {
+          if (_seekGeneration != mySeekGen) return;
           debugPrint(
               '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt result=fail error=$recoverAttempt1Err');
           attempt = 2;
+          try {
+            await _player.stop();
+          } catch (_) {}
           try {
             final wasOpus = stream?.isOpus ?? _activeStreamIsOpus;
             final AudioStreamResult fallbackStream;
             if (wasOpus) {
               debugPrint(
-                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 Opus gagal, fallback 1x Non-Opus (AAC)...');
+                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 Opus gagal, fallback 1x Non-Opus (AAC/Muxed)...');
               fallbackStream = await _youTubeService.resolveNonOpusStream(
                 song.videoId,
                 clientStartIndex: 0,
               );
             } else {
+              final usedIdx = YouTubeServiceImpl.findClientIndex(
+                  stream?.clientName ?? _activeStreamClientName);
+              final nextIdx = usedIdx >= 0
+                  ? (usedIdx + 1) % YouTubeServiceImpl.streamClients.length
+                  : 0;
               debugPrint(
-                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 non-Opus gagal, retry 1x URL segar...');
+                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 non-Opus gagal, retry 1x clientStartIndex=$nextIdx...');
               fallbackStream = await _youTubeService.resolveStreamUrl(
                 song.videoId,
-                clientStartIndex: 0,
+                clientStartIndex: nextIdx,
               );
             }
+            if (_seekGeneration != mySeekGen) return;
             await _loadRecoveredSeekStream(
                 song, fallbackStream, position, attempt);
             return;
@@ -1614,10 +1760,12 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           }
         }
       } finally {
-        _isRecoveringPlayback = false;
+        _endRecovery();
       }
     } finally {
-      _pendingSeekTarget = null;
+      if (_seekGeneration == mySeekGen) {
+        _pendingSeekTarget = null;
+      }
     }
   }
 

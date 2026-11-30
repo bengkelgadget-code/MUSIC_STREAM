@@ -368,5 +368,33 @@ KOMPILASI LAGU TERBAIK 2026 (79 Menit)
       expect(chapters[1].title, 'Chapter 2');
       expect(chapters[1].positionMs, 60000);
     });
+
+    test('parseChaptersFromDescription supports colon/dash attached and numbered prefixes', () {
+      const sample = '''
+00:00: Lagu Pembuka
+03:45-Lagu Kedua
+1.07:10 Lagu Ketiga
+''';
+      final chapters = parseChaptersFromDescription(sample);
+      expect(chapters.length, 3);
+      expect(chapters[0].positionMs, 0);
+      expect(chapters[0].title, 'Lagu Pembuka');
+      expect(chapters[1].positionMs, (3 * 60 + 45) * 1000);
+      expect(chapters[1].title, 'Lagu Kedua');
+      expect(chapters[2].positionMs, (7 * 60 + 10) * 1000);
+      expect(chapters[2].title, 'Lagu Ketiga');
+    });
+
+    test('YouTubeService.getChapters skips stale v1 empty cache', () async {
+      final box = Hive.box(BOX_SONG_CHAPTERS);
+      await box.put('stale_empty_v1', {
+        'v': 2,
+        'fetchedAt': DateTime.now().millisecondsSinceEpoch,
+        'chapters': [],
+      });
+      final ytService = YouTubeServiceImpl();
+      final chapters = await ytService.getChapters('stale_empty_v1');
+      expect(chapters, isEmpty);
+    });
   });
 }

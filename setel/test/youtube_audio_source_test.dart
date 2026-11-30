@@ -490,5 +490,51 @@ void main() {
         await server2.close();
       }
     });
+
+    test('probeStreamMidRangeSupport mengembalikan false pada 403 mid-range dan true pada 206', () async {
+      final server403 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final server206 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server403.listen((req) {
+        req.response.statusCode = HttpStatus.forbidden;
+        req.response.close();
+      });
+      server206.listen((req) {
+        req.response.statusCode = HttpStatus.partialContent;
+        req.response.headers.set('Content-Range', 'bytes 5000000-5000000/10000000');
+        req.response.add([42]);
+        req.response.close();
+      });
+
+      try {
+        final blocked = await probeStreamMidRangeSupport(
+          Uri.parse('http://${server403.address.host}:${server403.port}/s'),
+          {'User-Agent': 'TestUA'},
+          10000000,
+          tag: 251,
+          videoId: 'mid_403',
+        );
+        final ok = await probeStreamMidRangeSupport(
+          Uri.parse('http://${server206.address.host}:${server206.port}/s'),
+          {'User-Agent': 'TestUA'},
+          10000000,
+          tag: 251,
+          videoId: 'mid_206',
+        );
+        final small = await probeStreamMidRangeSupport(
+          Uri.parse('http://${server403.address.host}:${server403.port}/s'),
+          {'User-Agent': 'TestUA'},
+          500000,
+          tag: 249,
+          videoId: 'small_skip',
+        );
+
+        expect(blocked, isFalse);
+        expect(ok, isTrue);
+        expect(small, isTrue);
+      } finally {
+        await server403.close(force: true);
+        await server206.close(force: true);
+      }
+    });
   });
 }

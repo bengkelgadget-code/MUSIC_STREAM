@@ -100,6 +100,63 @@ Future<int?> probeStreamTotalBytes(
   return null;
 }
 
+/// Memverifikasi apakah CDN mengizinkan request Range di tengah file (untuk seek / chapter).
+/// Mengembalikan `false` bila CDN menolak dengan HTTP 401/403/410 (mis. batas ~1 MB Android client),
+/// dan `true` apabila mendapat 206/200 (atau timeout/error non-403 agar tidak false-negative).
+Future<bool> probeStreamMidRangeSupport(
+  Uri url,
+  Map<String, String> headers,
+  int totalBytes, {
+  int? tag,
+  String? videoId,
+  HttpClient? httpClient,
+  Duration timeout = const Duration(seconds: 4),
+  String logTag = 'YouTubeService',
+}) async {
+  if (totalBytes <= 1200 * 1024) {
+    return true;
+  }
+
+  final offset = totalBytes > 3145728 ? totalBytes ~/ 2 : totalBytes - 512;
+  HttpClient? client;
+  final ownsClient = httpClient == null;
+  try {
+    client = httpClient ?? HttpClient();
+    client.connectionTimeout = timeout;
+
+    final req = await client.getUrl(url).timeout(timeout);
+    headers.forEach((k, v) => req.headers.set(k, v));
+    req.headers.set('Range', 'bytes=$offset-$offset');
+
+    final resp = await req.close().timeout(timeout);
+    try {
+      if (resp.statusCode == 403 ||
+          resp.statusCode == 401 ||
+          resp.statusCode == 410) {
+        debugPrint(
+            '[$logTag] probe mid-range itag=${tag ?? 'unknown'} videoId=$videoId offset=$offset -> HTTP ${resp.statusCode} (seek diblokir)');
+        return false;
+      }
+      return true;
+    } finally {
+      try {
+        final socket = await resp.detachSocket();
+        socket.destroy();
+      } catch (_) {
+        await resp.drain().catchError((_) {});
+      }
+    }
+  } catch (e) {
+    debugPrint(
+        '[$logTag] probe mid-range itag=${tag ?? 'unknown'} error non-fatal: $e');
+    return true;
+  } finally {
+    if (ownsClient && client != null) {
+      client.close(force: true);
+    }
+  }
+}
+
 /// Custom [StreamAudioSource] untuk memutar YouTube audio stream tanpa hambatan.
 ///
 /// Melalui kelas ini, just_audio menjalankan proxy lokal (127.0.0.1) sehingga ExoPlayer
@@ -216,6 +273,7 @@ class YouTubeAudioSource extends StreamAudioSource {
 
               // Status 416 (Range Not Satisfiable)
               if (resp.statusCode == 416) {
+                await resp.drain().catchError((_) {});
                 debugPrint(
                     '[YouTubeAudioSource] Status 416 diterima (current: $current, totalBytes: $currentTotalBytes, videoId: $videoId)');
                 if (currentTotalBytes > 0 && current >= currentTotalBytes) {
@@ -271,6 +329,7 @@ class YouTubeAudioSource extends StreamAudioSource {
 
               // Status harus 206 (Partial Content) atau 200 (OK)
               if (resp.statusCode != 206 && resp.statusCode != 200) {
+                await resp.drain().catchError((_) {});
                 debugPrint(
                     '[YouTubeAudioSource] Chunk $current-$to gagal (status: ${resp.statusCode}, retry: ${retryCount + 1}/3, videoId: $videoId)');
 
