@@ -686,10 +686,10 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
           SwitchListTile(
             secondary:
                 const Icon(Icons.cloud_download_outlined, color: Colors.white70),
-            title: const Text('Unduh update otomatis',
+            title: const Text('Update otomatis',
                 style: TextStyle(color: Colors.white)),
             subtitle: const Text(
-                'Unduh pembaruan otomatis di latar belakang saat tersedia',
+                'Unduh dan pasang pembaruan otomatis saat tersedia',
                 style: TextStyle(color: Colors.white38, fontSize: 13)),
             value: _autoDownloadUpdate,
             activeTrackColor: const Color(0xFF1DB954),

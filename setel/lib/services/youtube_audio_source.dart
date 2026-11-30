@@ -78,6 +78,11 @@ Future<int?> probeStreamTotalBytes(
             }
           }
         }
+      } else if (resp.statusCode == 200 && resp.contentLength > 0) {
+        final total = resp.contentLength;
+        debugPrint(
+            '[$logTag] probe totalBytes itag=${tag ?? 'unknown'}: 0 -> $total (Content-Length 200)');
+        return total;
       }
     } finally {
       await resp.drain().catchError((_) {});
@@ -283,10 +288,12 @@ class YouTubeAudioSource extends StreamAudioSource {
                     clientName: clientName,
                   );
                   debugPrint(
-                      '[YouTubeAudioSource] Chunk $current-$to gagal status ${resp.statusCode} (videoId: $videoId). Mencoba self-healing re-resolve 1x (fallbackNonOpus: $isOpus)...');
+                      '[YouTubeAudioSource] Chunk $current-$to gagal status ${resp.statusCode} (videoId: $videoId). Mencoba self-healing re-resolve 1x (fallbackNonOpus: false)...');
                   try {
+                    // Selalu pertahankan format/codec yang sama saat re-resolve di tengah stream
+                    // agar bytes tidak berubah container (mis. WebM -> MP4) di dalam extractor aktif.
                     final fresh =
-                        await onReResolveUrl!(fallbackNonOpus: isOpus);
+                        await onReResolveUrl!(fallbackNonOpus: false);
                     currentUri = fresh.url;
                     currentHeaders = Map<String, String>.of(fresh.headers);
                     if (fresh.totalBytes > 0 && fresh.totalBytes != currentTotalBytes) {
@@ -333,6 +340,7 @@ class YouTubeAudioSource extends StreamAudioSource {
               }
 
               // 1C: Pada respons 206 PERTAMA tiap byteStream, parse TOTAL dari Content-Range (bytes a-b/TOTAL)
+              int? contentRangeStart;
               final contentRange = resp.headers.value('content-range');
               if (contentRange != null && contentRange.startsWith('bytes ')) {
                 final slashIdx = contentRange.indexOf('/');
@@ -341,6 +349,7 @@ class YouTubeAudioSource extends StreamAudioSource {
                   final totalPart = contentRange.substring(slashIdx + 1).trim();
                   final parts = rangePart.split('-');
                   if (parts.length == 2) {
+                    contentRangeStart = int.tryParse(parts[0]);
                     final rangeEnd = int.tryParse(parts[1]);
                     if (rangeEnd != null) {
                       expectedBytes = rangeEnd - current + 1;
@@ -350,6 +359,9 @@ class YouTubeAudioSource extends StreamAudioSource {
                   final serverTotal = int.tryParse(totalPart);
                   if (serverTotal != null && serverTotal > 0 && !hasCorrectedTotalBytes) {
                     hasCorrectedTotalBytes = true;
+                    if (totalBytes <= 0) {
+                      _probedTotalBytes ??= serverTotal;
+                    }
                     if (serverTotal != currentTotalBytes) {
                       debugPrint(
                           '[YouTubeAudioSource] totalBytes dikoreksi manifest=$currentTotalBytes server=$serverTotal videoId=$videoId');
@@ -362,82 +374,133 @@ class YouTubeAudioSource extends StreamAudioSource {
                 }
               }
 
-              final chunkBuffer = BytesBuilder(copy: false);
               final timedStream = resp.timeout(chunkTimeout);
 
-              if (resp.statusCode == 200) {
-                debugPrint(
-                    '[YouTubeAudioSource] Status 200 diterima untuk range $current-$to (videoId: $videoId), memotong hanya jendela yang diminta.');
-                // Ambil hanya jendela [current, to] dari body
-                int streamPos = 0;
+              if (resp.statusCode == 206 &&
+                  expectedBytes >= 64 * 1024 &&
+                  contentRangeStart == current) {
+                // Streaming progresif untuk chunk besar 206 agar ExoPlayer segera menerima
+                // byte pertama (~100ms, tidak terkena read timeout 8 detik saat seek/bab).
+                final chunkEndTarget = to;
                 await for (final data in timedStream) {
-                  final chunkStart = streamPos;
-                  final chunkEnd = streamPos + data.length - 1;
-                  streamPos += data.length;
-
-                  if (chunkEnd >= current && chunkStart <= to) {
-                    final sliceStart = max(0, current - chunkStart);
-                    final sliceEnd = min(data.length, to - chunkStart + 1);
-                    if (sliceStart < sliceEnd) {
-                      chunkBuffer.add(data.sublist(sliceStart, sliceEnd));
-                    }
-                  }
-                  if (streamPos > to) {
+                  if (data.isEmpty) continue;
+                  final remaining = chunkEndTarget - current + 1;
+                  if (remaining <= 0) break;
+                  final out = data.length <= remaining
+                      ? data
+                      : data.sublist(0, remaining);
+                  yield out;
+                  totalStreamedBytes += out.length;
+                  current += out.length;
+                  if (current > chunkEndTarget) {
                     break;
                   }
                 }
-                // 1D: Tutup respons 200 agar koneksi tidak menggantung & reset client
-                try {
-                  final socket = await resp.detachSocket();
-                  socket.destroy();
-                } catch (_) {}
-                if (httpClient == null) {
-                  try {
-                    client.close(force: true);
-                  } catch (_) {}
-                  client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+                if (current <= chunkEndTarget) {
+                  final missing = chunkEndTarget - current + 1;
+                  debugPrint(
+                      '[YouTubeAudioSource] Stream 206 terhenti lebih awal (kurang $missing bytes, range sisa: $current-$chunkEndTarget, retry: ${retryCount + 1}/3, videoId: $videoId)');
+                  retryCount++;
+                  if (retryCount < 3) {
+                    to = chunkEndTarget;
+                    expectedBytes = missing;
+                    await Future.delayed(const Duration(milliseconds: 250));
+                    continue;
+                  }
+                  lastChunkError = ChunkErrorInfo(
+                    videoId: videoId,
+                    statusCode: resp.statusCode,
+                    range: '$current-$chunkEndTarget',
+                    clientName: clientName,
+                  );
+                  final chunkErr = StreamChunkException(
+                    videoId: videoId,
+                    range: '$current-$chunkEndTarget',
+                    statusCode: resp.statusCode,
+                    message:
+                        'Stream 206 terhenti prematur (kurang $missing bytes) setelah 3x retry',
+                  );
+                  lastChunkException = chunkErr;
+                  throw chunkErr;
                 }
+                chunkSuccess = true;
               } else {
-                // 206 Partial Content: body langsung berisi byte range yang diminta dengan timeout
-                await for (final chunk in timedStream) {
-                  chunkBuffer.add(chunk);
-                }
-              }
+                final chunkBuffer = BytesBuilder(copy: false);
 
-              // Verifikasi integritas chunk: byte yang benar-benar diterima vs expectedBytes
-              if (chunkBuffer.length < expectedBytes) {
-                debugPrint(
-                    '[YouTubeAudioSource] Body pendek: diterima ${chunkBuffer.length} dari $expectedBytes bytes (range: $current-$to, retry: ${retryCount + 1}/3, videoId: $videoId)');
-                retryCount++;
-                if (retryCount < 3) {
-                  await Future.delayed(const Duration(milliseconds: 250));
-                  continue;
-                }
-                lastChunkError = ChunkErrorInfo(
-                  videoId: videoId,
-                  statusCode: resp.statusCode,
-                  range: '$current-$to',
-                  clientName: clientName,
-                );
-                debugPrint(
-                    '[YouTubeAudioSource] Stream berakhir prematur / gagal: body pendek setelah 3x retry pada range $current-$to (videoId: $videoId)');
-                final chunkErr = StreamChunkException(
-                  videoId: videoId,
-                  range: '$current-$to',
-                  statusCode: resp.statusCode,
-                  message:
-                      'Body lebih pendek dari yang diminta (${chunkBuffer.length}/$expectedBytes bytes) setelah 3x retry',
-                );
-                lastChunkException = chunkErr;
-                throw chunkErr;
-              }
+                if (resp.statusCode == 200) {
+                  debugPrint(
+                      '[YouTubeAudioSource] Status 200 diterima untuk range $current-$to (videoId: $videoId), memotong hanya jendela yang diminta.');
+                  // Ambil hanya jendela [current, to] dari body
+                  int streamPos = 0;
+                  await for (final data in timedStream) {
+                    final chunkStart = streamPos;
+                    final chunkEnd = streamPos + data.length - 1;
+                    streamPos += data.length;
 
-              // Chunk sukses: emit byte ke stream dan majukan current
-              final chunkLen = chunkBuffer.length;
-              yield chunkBuffer.takeBytes();
-              chunkSuccess = true;
-              totalStreamedBytes += chunkLen;
-              current = to + 1;
+                    if (chunkEnd >= current && chunkStart <= to) {
+                      final sliceStart = max(0, current - chunkStart);
+                      final sliceEnd = min(data.length, to - chunkStart + 1);
+                      if (sliceStart < sliceEnd) {
+                        chunkBuffer.add(data.sublist(sliceStart, sliceEnd));
+                      }
+                    }
+                    if (streamPos > to) {
+                      break;
+                    }
+                  }
+                  // 1D: Tutup respons 200 agar koneksi tidak menggantung & reset client
+                  try {
+                    final socket = await resp.detachSocket();
+                    socket.destroy();
+                  } catch (_) {}
+                  if (httpClient == null) {
+                    try {
+                      client.close(force: true);
+                    } catch (_) {}
+                    client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+                  }
+                } else {
+                  // 206 Partial Content kecil: buffer untuk menjaga integritas retry body pendek
+                  await for (final chunk in timedStream) {
+                    chunkBuffer.add(chunk);
+                  }
+                }
+
+                // Verifikasi integritas chunk: byte yang benar-benar diterima vs expectedBytes
+                if (chunkBuffer.length < expectedBytes) {
+                  debugPrint(
+                      '[YouTubeAudioSource] Body pendek: diterima ${chunkBuffer.length} dari $expectedBytes bytes (range: $current-$to, retry: ${retryCount + 1}/3, videoId: $videoId)');
+                  retryCount++;
+                  if (retryCount < 3) {
+                    await Future.delayed(const Duration(milliseconds: 250));
+                    continue;
+                  }
+                  lastChunkError = ChunkErrorInfo(
+                    videoId: videoId,
+                    statusCode: resp.statusCode,
+                    range: '$current-$to',
+                    clientName: clientName,
+                  );
+                  debugPrint(
+                      '[YouTubeAudioSource] Stream berakhir prematur / gagal: body pendek setelah 3x retry pada range $current-$to (videoId: $videoId)');
+                  final chunkErr = StreamChunkException(
+                    videoId: videoId,
+                    range: '$current-$to',
+                    statusCode: resp.statusCode,
+                    message:
+                        'Body lebih pendek dari yang diminta (${chunkBuffer.length}/$expectedBytes bytes) setelah 3x retry',
+                  );
+                  lastChunkException = chunkErr;
+                  throw chunkErr;
+                }
+
+                // Chunk sukses: emit byte ke stream dan majukan current
+                final chunkLen = chunkBuffer.length;
+                yield chunkBuffer.takeBytes();
+                chunkSuccess = true;
+                totalStreamedBytes += chunkLen;
+                current = to + 1;
+              }
             } catch (e) {
               if (e is StreamChunkException) rethrow;
 

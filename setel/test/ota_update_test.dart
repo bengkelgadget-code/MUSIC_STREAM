@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -54,9 +55,7 @@ void main() {
         'hidePlayProtectNotice': false,
       });
 
-      UpdateService.isDownloading = false;
-      UpdateService.pendingUpdate = null;
-      UpdateService.pendingApkPath = null;
+      UpdateService.resetStateForTests();
       methodCalls.clear();
 
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -67,6 +66,7 @@ void main() {
     });
 
     tearDown(() {
+      UpdateService.resetStateForTests();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, null);
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -150,17 +150,13 @@ void main() {
           testIsPlaying: false,
         );
       });
-      await tester.pumpAndSettle();
+      await tester.pump();
 
-      // Verifikasi dialog "Pembaruan Siap Dipasang" langsung muncul tanpa harus klik Unduh dulu!
-      expect(find.text('Pembaruan Siap Dipasang'), findsOneWidget);
-      expect(find.text('Pasang Sekarang'), findsOneWidget);
+      // Mode pure otomatis: TIDAK ada dialog konfirmasi "Pembaruan Siap Dipasang"
+      expect(find.text('Pembaruan Siap Dipasang'), findsNothing);
+      expect(find.text('Pasang Sekarang'), findsNothing);
 
-      // Klik Pasang Sekarang
-      await tester.tap(find.text('Pasang Sekarang'));
-      await tester.pumpAndSettle();
-
-      // Platform installer harus dipanggil
+      // Platform installer langsung dipicu otomatis setelah download & verifikasi SHA-256
       expect(methodCalls.length, 1);
       expect(methodCalls.first.method, 'installApk');
       expect(methodCalls.first.arguments['filePath'], contains('update_Setel_v32.apk'));
@@ -309,9 +305,11 @@ void main() {
       expect(targetFile.existsSync(), isFalse);
     });
 
-    testWidgets('unduh selesai saat lagu SEDANG DIPUTAR: TIDAK memicu dialog/installer (disimpan pending)',
+    testWidgets('unduh selesai saat lagu SEDANG DIPUTAR: ditunda, lalu pasang otomatis saat lagu berhenti',
         (tester) async {
       final apkContent = utf8.encode('SAFE_APK_CONTENT');
+      final playbackController = StreamController<bool>.broadcast();
+      addTearDown(playbackController.close);
 
       final dio = Dio();
       dio.httpClientAdapter = MockHttpClientAdapter((options) async {
@@ -348,17 +346,95 @@ void main() {
           buildCtx,
           client: dio,
           testIsPlaying: true, // LAGU SEDANG DIPUTAR!
+          testPlaybackStream: playbackController.stream,
         );
       });
       await tester.pump();
 
-      // Dialog "Pembaruan Siap Dipasang" TIDAK boleh muncul karena lagu sedang diputar!
+      // Belum memicu installer selama lagu masih diputar
       expect(find.text('Pembaruan Siap Dipasang'), findsNothing);
       expect(methodCalls.isEmpty, isTrue);
 
       // File tersimpan sebagai pending
       expect(UpdateService.pendingApkPath, isNotNull);
       expect(File(UpdateService.pendingApkPath!).existsSync(), isTrue);
+
+      // Saat lagu dijeda/berhenti, installer otomatis terpanggil tanpa dialog modal
+      await tester.runAsync(() async {
+        playbackController.add(false);
+        await Future.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+
+      expect(methodCalls.length, 1);
+      expect(methodCalls.first.method, 'installApk');
+      expect(methodCalls.first.arguments['filePath'], contains('update_Setel_v32.apk'));
+    });
+
+    testWidgets('PERMISSION_REQUIRED memunculkan prompt izin satu kali & tombol Buka Pengaturan memanggil channel',
+        (tester) async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (MethodCall call) async {
+        methodCalls.add(call);
+        if (call.method == 'installApk') {
+          throw PlatformException(
+            code: 'PERMISSION_REQUIRED',
+            message: 'Izin install belum aktif',
+          );
+        }
+        return true;
+      });
+
+      final apkContent = utf8.encode('VALID_APK_NEEDS_PERM');
+      final dio = Dio();
+      dio.httpClientAdapter = MockHttpClientAdapter((options) async {
+        if (options.path.contains('version.json')) {
+          final jsonStr = jsonEncode({
+            'version_code': 32,
+            'version_name': '1.3.14',
+            'download_url': 'https://example.com/Setel.apk',
+            'changelog': 'Permission prompt test',
+            'force_update': false,
+          });
+          return ResponseBody.fromString(jsonStr, 200);
+        } else {
+          return ResponseBody.fromBytes(apkContent, 200);
+        }
+      });
+
+      late BuildContext buildCtx;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) {
+                buildCtx = context;
+                return const SizedBox();
+              },
+            ),
+          ),
+        ),
+      );
+
+      await tester.runAsync(() async {
+        await UpdateService.checkUpdate(
+          buildCtx,
+          client: dio,
+          testIsPlaying: false,
+        );
+      });
+      await tester.pumpAndSettle();
+
+      expect(find.text('Izinkan Pemasangan Otomatis'), findsOneWidget);
+      expect(find.text('Buka Pengaturan'), findsOneWidget);
+
+      await tester.tap(find.text('Buka Pengaturan'));
+      await tester.pumpAndSettle();
+
+      expect(methodCalls.map((c) => c.method).toList(), [
+        'installApk',
+        'openInstallPermissionSettings',
+      ]);
     });
   });
 }

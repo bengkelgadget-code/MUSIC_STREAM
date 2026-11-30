@@ -97,6 +97,11 @@ class MockAudioPlayerForSeekAndFocus implements ja.AudioPlayer {
     _playbackEventController.addError(error);
   }
 
+  void emitProcessingState(ja.ProcessingState state) {
+    _processingStateController.add(state);
+    _playerStateController.add(ja.PlayerState(_playing, state));
+  }
+
   void setMockPosition(Duration pos) {
     _mockPosition = pos;
     _positionController.add(pos);
@@ -172,6 +177,7 @@ class FakeConfigurableYouTubeService implements YouTubeService {
   bool isOpusStream = false;
   Future<AudioStreamResult> Function(String videoId, {int clientStartIndex})? onResolveStreamUrl;
   Future<AudioStreamResult> Function(String videoId, {int clientStartIndex})? onResolveNonOpusStream;
+  Future<List<SongChapter>> Function(String videoId)? onGetChapters;
 
   @override
   Future<AudioStreamResult> resolveStreamUrl(String videoId, {int clientStartIndex = 0}) async {
@@ -208,7 +214,8 @@ class FakeConfigurableYouTubeService implements YouTubeService {
   @override
   Future<List<String>> getSuggestions(String query) async => [];
   @override
-  Future<List<SongChapter>> getChapters(String videoId) async => [];
+  Future<List<SongChapter>> getChapters(String videoId) async =>
+      onGetChapters != null ? await onGetChapters!(videoId) : [];
   @override
   Future<List<Song>> getRelatedSongs(String videoId, {int limit = 20}) async => [];
   @override
@@ -533,6 +540,178 @@ void main() {
       mockPlayer.onSetAudioSource = null;
       await playerService.togglePlayPause();
       expect(playerService.playbackError, isNull);
+    });
+  });
+
+  group('v1.3.17 Seek Deadlock, Chapter & Play Recovery Tests', () {
+    late MockAudioPlayerForSeekAndFocus mockPlayer;
+    late SetelAudioHandler handler;
+    late FakeConfigurableYouTubeService youTubeService;
+    late StreamController<AudioInterruptionEvent> interruptionController;
+    late AudioPlayerServiceImpl playerService;
+
+    const compilationSong = Song(
+      videoId: 'comp_60m',
+      title: 'Kompilasi 60 Menit',
+      artist: 'Channel',
+      durationMs: 3600000,
+      thumbnailUrl: '',
+    );
+
+    setUp(() {
+      mockPlayer = MockAudioPlayerForSeekAndFocus();
+      mockPlayer.setMockDuration(const Duration(minutes: 60));
+      handler = SetelAudioHandler();
+      youTubeService = FakeConfigurableYouTubeService();
+      interruptionController = StreamController<AudioInterruptionEvent>.broadcast();
+
+      playerService = AudioPlayerServiceImpl(
+        player: mockPlayer,
+        audioHandler: handler,
+        youTubeService: youTubeService,
+        testInterruptionStream: interruptionController.stream,
+        seekTimeout: const Duration(milliseconds: 120),
+      );
+    });
+
+    tearDown(() {
+      playerService.dispose();
+      interruptionController.close();
+      YouTubeAudioSource.resetLastChunkError();
+    });
+
+    test('seek hang + idle state langsung memicu seek recovery tanpa menggantung', () async {
+      await playerService.playSong(compilationSong);
+      mockPlayer.emitState(playing: true);
+
+      mockPlayer.onSeek = (_) => Completer<void>().future;
+
+      final seekFuture = playerService.seek(const Duration(seconds: 50));
+      await pumpEventQueue();
+
+      // Simulasikan ExoPlayer masuk idle diam-diam tanpa menyelesaikan seekResult
+      mockPlayer.emitState(playing: false, processingState: ja.ProcessingState.idle);
+
+      await seekFuture;
+      expect(mockPlayer.setAudioSourceCallCount, 2);
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(seconds: 50));
+      expect(mockPlayer.playing, isTrue);
+      expect(playerService.playbackError, isNull);
+    });
+
+    test('seek hang melampaui timeout otomatis memicu seek recovery', () async {
+      await playerService.playSong(compilationSong);
+      mockPlayer.emitState(playing: true);
+
+      mockPlayer.onSeek = (_) => Completer<void>().future;
+
+      await playerService.seek(const Duration(seconds: 60));
+      expect(mockPlayer.setAudioSourceCallCount, 2);
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(seconds: 60));
+      expect(mockPlayer.playing, isTrue);
+      expect(playerService.playbackError, isNull);
+    });
+
+    test('chapter next/previous melompat tepat 1 bab per klik dan otomatis play bila sempat jeda', () async {
+      youTubeService.onGetChapters = (_) async => const [
+        SongChapter(title: 'Bab 1', positionMs: 0),
+        SongChapter(title: 'Bab 2', positionMs: 300000),
+        SongChapter(title: 'Bab 3', positionMs: 600000),
+        SongChapter(title: 'Bab 4', positionMs: 900000),
+      ];
+
+      PlayerState? latestState;
+      final sub = playerService.playerState.listen((s) => latestState = s);
+      addTearDown(sub.cancel);
+
+      await playerService.playSong(compilationSong);
+      await pumpEventQueue();
+      expect(latestState?.chapters.length, 4);
+      expect(latestState?.chapterIndex, 0);
+
+      // Pause lalu tekan next chapter -> harus lompat ke Bab 2 (index 1) dan mulai memutar
+      mockPlayer.emitState(playing: false);
+      await playerService.next();
+      await pumpEventQueue();
+      expect(mockPlayer.lastSeekPosition, const Duration(milliseconds: 300000));
+      expect(latestState?.chapterIndex, 1);
+      expect(mockPlayer.playing, isTrue);
+
+      await playerService.next();
+      await pumpEventQueue();
+      expect(mockPlayer.lastSeekPosition, const Duration(milliseconds: 600000));
+      expect(latestState?.chapterIndex, 2);
+
+      await playerService.previous();
+      await pumpEventQueue();
+      expect(mockPlayer.lastSeekPosition, const Duration(milliseconds: 300000));
+      expect(latestState?.chapterIndex, 1);
+    });
+
+    test('recoveryAttempts ter-reset sesudah recovery sehat sehingga error kedua tetap pulih', () async {
+      await playerService.playSong(compilationSong);
+      mockPlayer.emitState(playing: true);
+
+      mockPlayer.setMockPosition(const Duration(seconds: 20));
+      mockPlayer.emitPlaybackError(PlatformException(code: '0', message: 'Chunk error 1'));
+      await pumpEventQueue();
+      expect(mockPlayer.setAudioSourceCallCount, 2);
+      expect(mockPlayer.playing, isTrue);
+
+      mockPlayer.setMockPosition(const Duration(seconds: 45));
+      mockPlayer.emitPlaybackError(PlatformException(code: '0', message: 'Chunk error 2'));
+      await pumpEventQueue();
+      expect(mockPlayer.setAudioSourceCallCount, 3);
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(seconds: 45));
+      expect(mockPlayer.playing, isTrue);
+      expect(playerService.playbackError, isNull);
+    });
+
+    test('togglePlayPause memulihkan dari idle ke posisi terakhir & memutar ulang dari completed', () async {
+      // Bagian A: idle setelah error + position reset ke 0 -> pulih ke 42s
+      await playerService.playSong(compilationSong);
+      mockPlayer.emitState(playing: true);
+      mockPlayer.setMockPosition(const Duration(seconds: 42));
+      await pumpEventQueue();
+
+      mockPlayer.onSetAudioSource = (_, {preload = true, initialPosition, initialIndex}) async {
+        throw PlatformException(code: '0', message: 'Network drop');
+      };
+      mockPlayer.emitPlaybackError(PlatformException(code: '0', message: 'Source error'));
+      await pumpEventQueue();
+
+      expect(mockPlayer.stopCallCount, greaterThanOrEqualTo(1));
+      mockPlayer.setMockPosition(Duration.zero);
+      expect(playerService.playbackError, isNotNull);
+
+      mockPlayer.onSetAudioSource = null;
+      await playerService.togglePlayPause();
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(seconds: 42));
+      expect(mockPlayer.playing, isTrue);
+      expect(playerService.playbackError, isNull);
+
+      // Bagian B: state completed -> togglePlayPause seek ke awal dan memutar
+      mockPlayer.setMockPosition(const Duration(minutes: 59, seconds: 58));
+      mockPlayer.emitProcessingState(ja.ProcessingState.completed);
+      await pumpEventQueue();
+
+      await playerService.togglePlayPause();
+      expect(mockPlayer.lastSeekPosition, Duration.zero);
+      expect(mockPlayer.playing, isTrue);
+    });
+
+    test('kompilasi 60m terputus pada 55m (sisa 5m < 10%) tetap memicu recovery', () async {
+      await playerService.playSong(compilationSong);
+      mockPlayer.emitState(playing: true);
+      mockPlayer.setMockDuration(const Duration(minutes: 60));
+      mockPlayer.setMockPosition(const Duration(minutes: 55));
+
+      mockPlayer.emitProcessingState(ja.ProcessingState.completed);
+      await pumpEventQueue();
+
+      expect(mockPlayer.setAudioSourceCallCount, 2);
+      expect(mockPlayer.lastSetAudioSourceInitialPosition, const Duration(minutes: 55));
+      expect(mockPlayer.playing, isTrue);
     });
   });
 }

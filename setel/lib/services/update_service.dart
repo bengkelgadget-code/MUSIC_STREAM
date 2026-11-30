@@ -45,6 +45,8 @@ class UpdateInfo {
   }
 }
 
+enum _InstallInvokeStatus { started, permissionRequired, cancelledOrFailed }
+
 class UpdateService {
   static const String versionJsonUrl =
       'https://raw.githubusercontent.com/bengkelgadget-code/MUSIC_STREAM/main/version.json';
@@ -55,20 +57,61 @@ class UpdateService {
       MethodChannel('com.bengkel.setel/installer');
 
   static bool isDownloading = false;
+  static bool isInstalling = false;
   static double downloadProgress = 0.0;
   static CancelToken? _activeCancelToken;
   static UpdateInfo? pendingUpdate;
   static String? pendingApkPath;
+  static int? _autoTriggeredVersionCode;
   static StreamSubscription? _playbackWatcherSub;
 
-  /// Pemicu instalasi file APK lokal lewat platform channel
-  static Future<bool> installApk(String filePath) async {
+  @visibleForTesting
+  static void resetStateForTests() {
+    _playbackWatcherSub?.cancel();
+    _playbackWatcherSub = null;
+    isDownloading = false;
+    isInstalling = false;
+    downloadProgress = 0.0;
+    _activeCancelToken = null;
+    pendingUpdate = null;
+    pendingApkPath = null;
+    _autoTriggeredVersionCode = null;
+  }
+
+  static Future<_InstallInvokeStatus> _invokeInstallApk(String filePath) async {
     try {
       final res = await _installerChannel
           .invokeMethod<bool>('installApk', {'filePath': filePath});
-      return res ?? false;
+      return (res ?? false)
+          ? _InstallInvokeStatus.started
+          : _InstallInvokeStatus.cancelledOrFailed;
+    } on PlatformException catch (e) {
+      debugPrint(
+          '[UpdateService] PlatformException saat installApk: ${e.code} ${e.message}');
+      if (e.code == 'PERMISSION_REQUIRED') {
+        return _InstallInvokeStatus.permissionRequired;
+      }
+      return _InstallInvokeStatus.cancelledOrFailed;
     } catch (e) {
       debugPrint('[UpdateService] Gagal memicu installer APK: $e');
+      return _InstallInvokeStatus.cancelledOrFailed;
+    }
+  }
+
+  /// Pemicu instalasi file APK lokal lewat platform channel
+  static Future<bool> installApk(String filePath) async {
+    final status = await _invokeInstallApk(filePath);
+    return status == _InstallInvokeStatus.started;
+  }
+
+  /// Membuka halaman pengaturan izin pasang aplikasi tidak dikenal (Android 8+)
+  static Future<bool> openInstallPermissionSettings() async {
+    try {
+      final res = await _installerChannel
+          .invokeMethod<bool>('openInstallPermissionSettings');
+      return res ?? false;
+    } catch (e) {
+      debugPrint('[UpdateService] Gagal membuka pengaturan izin install: $e');
       return false;
     }
   }
@@ -144,8 +187,12 @@ class UpdateService {
     bool showNoUpdateToast = false,
     Dio? client,
     bool? testIsPlaying,
+    Stream<bool>? testPlaybackStream,
     SharedPreferences? testPrefs,
   }) async {
+    if (showNoUpdateToast) {
+      _autoTriggeredVersionCode = null;
+    }
     try {
       final updateInfo = await fetchVersionInfo(client: client);
       if (!context.mounted) return;
@@ -180,13 +227,14 @@ class UpdateService {
           return;
         }
 
-        // 2. Non-force + Auto download NYALA: unduh otomatis di background
+        // 2. Non-force + Auto download NYALA: unduh & pasang otomatis di background
         if (autoDownload) {
           await _handleAutoDownloadFlow(
             context,
             updateInfo: updateInfo,
             client: client,
             testIsPlaying: testIsPlaying,
+            testPlaybackStream: testPlaybackStream,
           );
           return;
         }
@@ -252,6 +300,7 @@ class UpdateService {
     required UpdateInfo updateInfo,
     Dio? client,
     bool? testIsPlaying,
+    Stream<bool>? testPlaybackStream,
   }) async {
     final tempDir = await getTemporaryDirectory();
     final apkPath =
@@ -272,10 +321,13 @@ class UpdateService {
         pendingUpdate = updateInfo;
         pendingApkPath = apkPath;
         if (context.mounted) {
-          _offerInstallationWhenSafe(context,
-              updateInfo: updateInfo,
-              apkPath: apkPath,
-              testIsPlaying: testIsPlaying);
+          await _offerInstallationWhenSafe(
+            context,
+            updateInfo: updateInfo,
+            apkPath: apkPath,
+            testIsPlaying: testIsPlaying,
+            testPlaybackStream: testPlaybackStream,
+          );
         }
         return;
       } else {
@@ -402,223 +454,175 @@ class UpdateService {
     pendingApkPath = apkPath;
 
     if (context.mounted) {
-      _offerInstallationWhenSafe(context,
-          updateInfo: updateInfo,
-          apkPath: apkPath,
-          testIsPlaying: testIsPlaying);
+      await _offerInstallationWhenSafe(
+        context,
+        updateInfo: updateInfo,
+        apkPath: apkPath,
+        testIsPlaying: testIsPlaying,
+        testPlaybackStream: testPlaybackStream,
+      );
     }
   }
 
-  /// Menawarkan instalasi HANYA saat aman (tidak ada pemutaran lagu)
-  static void _offerInstallationWhenSafe(
+  /// Memasang pembaruan otomatis segera bila pemutaran sedang jeda/idle,
+  /// atau menundanya otomatis hingga musik berhenti diputar.
+  static Future<void> _offerInstallationWhenSafe(
     BuildContext context, {
     required UpdateInfo updateInfo,
     required String apkPath,
     bool? testIsPlaying,
-  }) {
+    Stream<bool>? testPlaybackStream,
+  }) async {
     final isPlaying = testIsPlaying ?? isPlaybackActive();
 
     if (isPlaying) {
-      // TIDAK aman: pemutaran sedang berjalan!
+      // Tunda sampai musik berhenti agar tidak memutus pemutaran secara paksa
       debugPrint(
-          '[UpdateService] Pembaruan siap tetapi lagu sedang diputar. Menunda dialog...');
+          '[UpdateService] Pembaruan siap tetapi lagu sedang diputar. Menunda instalasi...');
       _safeShowSnackBar(
         context,
         const SnackBar(
           content: Text(
-              'Pembaruan siap, akan ditawarkan saat pemutaran berhenti.'),
+              'Pembaruan siap, akan dipasang otomatis saat pemutaran berhenti.'),
           duration: Duration(seconds: 4),
           backgroundColor: Color(0xFF282828),
         ),
       );
 
-      // Pantau stream pemutaran: saat pause/stop, tawarkan pembaruan
       _playbackWatcherSub?.cancel();
+      _playbackWatcherSub = null;
+
+      void onPlaybackStateChanged(bool stillPlaying) {
+        if (!stillPlaying &&
+            pendingApkPath != null &&
+            File(pendingApkPath!).existsSync()) {
+          _playbackWatcherSub?.cancel();
+          _playbackWatcherSub = null;
+          unawaited(_triggerAutoInstall(
+            context.mounted ? context : null,
+            updateInfo: updateInfo,
+            apkPath: apkPath,
+          ));
+        }
+      }
+
       try {
-        _playbackWatcherSub =
-            globalAudioHandler.playbackState.listen((playbackState) {
-          if (!playbackState.playing &&
-              pendingApkPath != null &&
-              File(pendingApkPath!).existsSync()) {
-            _playbackWatcherSub?.cancel();
-            _playbackWatcherSub = null;
-            if (context.mounted) {
-              _showReadyToInstallDialog(context,
-                  updateInfo: updateInfo, apkPath: apkPath);
-            }
-          }
-        });
+        if (testPlaybackStream != null) {
+          _playbackWatcherSub =
+              testPlaybackStream.listen(onPlaybackStateChanged);
+        } else {
+          _playbackWatcherSub =
+              globalAudioHandler.playbackState.listen((playbackState) {
+            onPlaybackStateChanged(playbackState.playing);
+          });
+        }
       } catch (_) {}
     } else {
-      // Aman: pemutar idle/paused
-      _showReadyToInstallDialog(context,
-          updateInfo: updateInfo, apkPath: apkPath);
+      // Aman: pemutar idle/paused -> langsung pasang otomatis tanpa modal konfirmasi!
+      await _triggerAutoInstall(
+        context.mounted ? context : null,
+        updateInfo: updateInfo,
+        apkPath: apkPath,
+      );
     }
   }
 
-  /// Dialog "Pembaruan Siap Dipasang" (Unduhan sudah selesai di background)
-  static Future<void> _showReadyToInstallDialog(
-    BuildContext context, {
+  /// Menjalankan instalasi APK otomatis via Android PackageInstaller.
+  static Future<void> _triggerAutoInstall(
+    BuildContext? context, {
     required UpdateInfo updateInfo,
     required String apkPath,
   }) async {
-    final prefs = await SharedPreferences.getInstance();
-    bool hidePlayProtect = prefs.getBool(keyHidePlayProtectNotice) ?? false;
-    bool dontShowAgainChecked = hidePlayProtect;
+    if (isInstalling) return;
+    if (_autoTriggeredVersionCode == updateInfo.versionCode) return;
 
+    isInstalling = true;
+    _autoTriggeredVersionCode = updateInfo.versionCode;
+    try {
+      if (context != null && context.mounted) {
+        _safeShowSnackBar(
+          context,
+          SnackBar(
+            content: Text('Memasang pembaruan v${updateInfo.versionName}...'),
+            duration: const Duration(seconds: 3),
+            backgroundColor: const Color(0xFF1DB954),
+          ),
+        );
+      }
+
+      final status = await _invokeInstallApk(apkPath);
+      if (status == _InstallInvokeStatus.permissionRequired &&
+          context != null &&
+          context.mounted) {
+        _showInstallPermissionDialog(context, updateInfo: updateInfo);
+      } else if (status == _InstallInvokeStatus.cancelledOrFailed &&
+          context != null &&
+          context.mounted) {
+        _safeShowSnackBar(
+          context,
+          SnackBar(
+            content: Text(
+                'Pemasangan otomatis v${updateInfo.versionName} dibatalkan atau gagal. Coba lagi dari Pengaturan.'),
+            backgroundColor: Colors.orangeAccent,
+          ),
+        );
+      }
+    } finally {
+      isInstalling = false;
+    }
+  }
+
+  /// Prompt satu kali apabila izin pemasangan dari sumber Setel belum aktif di Android.
+  static void _showInstallPermissionDialog(
+    BuildContext context, {
+    required UpdateInfo updateInfo,
+  }) {
     if (!context.mounted) return;
-
     showDialog(
       context: context,
-      barrierDismissible: true,
-      builder: (dialogCtx) {
-        return StatefulBuilder(
-          builder: (ctx, setDialogState) {
-            return AlertDialog(
-              backgroundColor: const Color(0xFF242424),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-              ),
-              title: const Row(
-                children: [
-                  Icon(Icons.check_circle_rounded,
-                      color: Color(0xFF1DB954)),
-                  SizedBox(width: 8),
-                  Text(
-                    'Pembaruan Siap Dipasang',
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
-                    ),
-                  ),
-                ],
-              ),
-              content: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Versi v${updateInfo.versionName} telah berhasil diunduh.',
-                    style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: Color(0xFF1DB954),
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  const Text(
-                    'Catatan Perubahan:',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white70,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    width: double.infinity,
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF181818),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: Colors.white10),
-                    ),
-                    child: Text(
-                      updateInfo.changelog,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: Colors.white70,
-                      ),
-                    ),
-                  ),
-                  if (!hidePlayProtect) ...[
-                    const SizedBox(height: 12),
-                    Container(
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.amber.withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.amber.withValues(alpha: 0.3)),
-                      ),
-                      child: const Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Icon(Icons.security, size: 16, color: Colors.amber),
-                          SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              'Catatan: Android mungkin menampilkan peringatan Play Protect saat memasang APK dari luar Play Store.',
-                              style: TextStyle(fontSize: 11, color: Colors.amber),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Checkbox(
-                          value: dontShowAgainChecked,
-                          activeColor: const Color(0xFF1DB954),
-                          onChanged: (val) {
-                            setDialogState(() {
-                              dontShowAgainChecked = val ?? false;
-                            });
-                            prefs.setBool(
-                                keyHidePlayProtectNotice, dontShowAgainChecked);
-                          },
-                        ),
-                        const Expanded(
-                          child: Text(
-                            'Jangan tampilkan pesan ini lagi',
-                            style: TextStyle(fontSize: 11, color: Colors.white54),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(dialogCtx),
-                  child: const Text(
-                    'Nanti',
-                    style: TextStyle(color: Colors.white54),
-                  ),
+      builder: (dialogCtx) => AlertDialog(
+        backgroundColor: const Color(0xFF242424),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(
+          children: [
+            Icon(Icons.system_security_update_warning_rounded,
+                color: Color(0xFF1DB954)),
+            SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                'Izinkan Pemasangan Otomatis',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                  color: Colors.white,
                 ),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF1DB954),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                  ),
-                  onPressed: () async {
-                    // Cek keamanan sekali lagi sebelum pasang
-                    if (isPlaybackActive()) {
-                      Navigator.pop(dialogCtx);
-                      _safeShowSnackBar(
-                        context,
-                        const SnackBar(
-                          content: Text(
-                              'Hentikan pemutaran lagu terlebih dahulu sebelum memasang pembaruan.'),
-                          backgroundColor: Colors.orangeAccent,
-                        ),
-                      );
-                      return;
-                    }
-                    Navigator.pop(dialogCtx);
-                    await installApk(apkPath);
-                  },
-                  child: const Text('Pasang Sekarang'),
-                ),
-              ],
-            );
-          },
-        );
-      },
+              ),
+            ),
+          ],
+        ),
+        content: Text(
+          'Pembaruan v${updateInfo.versionName} sudah terunduh. Aktifkan izin pemasangan aplikasi dari Setel agar update otomatis dapat berjalan.',
+          style: const TextStyle(color: Colors.white70, fontSize: 13),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx),
+            child: const Text('Nanti', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF1DB954),
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () async {
+              Navigator.pop(dialogCtx);
+              _autoTriggeredVersionCode = null;
+              await openInstallPermissionSettings();
+            },
+            child: const Text('Buka Pengaturan'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -815,7 +819,12 @@ class UpdateService {
                           if (dialogContext.mounted) {
                             Navigator.pop(dialogContext);
                           }
-                          await installApk(apkPath);
+                          final status = await _invokeInstallApk(apkPath);
+                          if (status == _InstallInvokeStatus.permissionRequired &&
+                              context.mounted) {
+                            _showInstallPermissionDialog(context,
+                                updateInfo: updateInfo);
+                          }
                         } catch (e) {
                           setDialogState(() {
                             isDialogDownloading = false;
