@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:audio_session/audio_session.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart' as ja;
@@ -872,6 +873,299 @@ void main() {
       final expectedRotated = (androidSdklessIdx + 1) % YouTubeServiceImpl.streamClients.length;
       expect(requestedIndices, [0, expectedRotated]);
       expect(playerService.playbackError, isNull);
+    });
+  });
+
+  group('v1.3.19 Load Rotation, Diagnostic Logging & Pending Seek Timeout', () {
+    late MockAudioPlayerForSeekAndFocus mockPlayer;
+    late SetelAudioHandler handler;
+    late FakeConfigurableYouTubeService youTubeService;
+    late StreamController<AudioInterruptionEvent> interruptionController;
+    late AudioPlayerServiceImpl playerService;
+    late DateTime fakeNow;
+
+    const shortSong = Song(
+      videoId: 'v19_short',
+      title: 'Test Short v1.3.19',
+      artist: 'Artist',
+      durationMs: 180000,
+      thumbnailUrl: '',
+    );
+
+    setUp(() {
+      fakeNow = DateTime(2026, 12, 4, 12, 0, 0);
+      mockPlayer = MockAudioPlayerForSeekAndFocus();
+      mockPlayer.setMockDuration(const Duration(seconds: 180));
+      handler = SetelAudioHandler();
+      youTubeService = FakeConfigurableYouTubeService();
+      interruptionController = StreamController<AudioInterruptionEvent>.broadcast();
+
+      playerService = AudioPlayerServiceImpl(
+        player: mockPlayer,
+        audioHandler: handler,
+        youTubeService: youTubeService,
+        testInterruptionStream: interruptionController.stream,
+        clock: () => fakeNow,
+      );
+    });
+
+    tearDown(() {
+      playerService.dispose();
+      interruptionController.close();
+      YouTubeAudioSource.resetLastChunkError();
+    });
+
+    test('load gagal pada klien X merotasi retry ke clientStartIndex = X+1 (non-Opus dan Opus)', () async {
+      final nonOpusStartIndices = <int>[];
+      final iosIdx = YouTubeServiceImpl.findClientIndex('ios');
+      final expectedNext =
+          (iosIdx + 1) % YouTubeServiceImpl.streamClients.length;
+
+      youTubeService.onResolveStreamUrl = (videoId, {int clientStartIndex = 0}) async {
+        nonOpusStartIndices.add(clientStartIndex);
+        return AudioStreamResult(
+          url: Uri.parse('https://example.com/non_opus_$clientStartIndex.m4a'),
+          headers: {},
+          totalBytes: 1500000,
+          contentType: 'audio/mp4',
+          codec: 'mp4a.40.2',
+          clientName: 'ios',
+          tag: 140,
+          seekSupported: true,
+        );
+      };
+
+      int calls = 0;
+      mockPlayer.onSetAudioSource = (source, {preload = true, initialPosition, initialIndex}) async {
+        calls++;
+        if (calls == 1) {
+          throw PlatformException(code: '0', message: 'Source error');
+        }
+        return const Duration(seconds: 180);
+      };
+
+      await playerService.playSong(shortSong);
+      expect(nonOpusStartIndices, [0, expectedNext]);
+
+      // Juga verifikasi fallback Opus -> Non-Opus memakai X+1 (bukan 0)
+      final opusFallbackStartIndices = <int>[];
+      final androidIdx = YouTubeServiceImpl.findClientIndex('android');
+      final expectedAfterAndroid =
+          (androidIdx + 1) % YouTubeServiceImpl.streamClients.length;
+
+      youTubeService.onResolveStreamUrl = (videoId, {int clientStartIndex = 0}) async {
+        return AudioStreamResult(
+          url: Uri.parse('https://example.com/opus_$clientStartIndex.webm'),
+          headers: {},
+          totalBytes: 1500000,
+          contentType: 'audio/webm',
+          codec: 'opus',
+          clientName: 'android',
+          tag: 249,
+          seekSupported: false,
+        );
+      };
+      youTubeService.onResolveNonOpusStream = (videoId, {int clientStartIndex = 0}) async {
+        opusFallbackStartIndices.add(clientStartIndex);
+        return AudioStreamResult(
+          url: Uri.parse('https://example.com/aac_$clientStartIndex.m4a'),
+          headers: {},
+          totalBytes: 1500000,
+          contentType: 'audio/mp4',
+          codec: 'mp4a.40.2',
+          clientName: 'ios',
+          tag: 140,
+          seekSupported: true,
+        );
+      };
+
+      calls = 0;
+      await playerService.playSong(shortSong);
+      expect(opusFallbackStartIndices, [expectedAfterAndroid]);
+    });
+
+    test('log RESOLVE-OK dan DIAGNOSIS mencetak klien + itag aktual (bukan hardcode androidSdkless)', () async {
+      final logs = <String>[];
+      final originalDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+      addTearDown(() {
+        debugPrint = originalDebugPrint;
+      });
+
+      youTubeService.onResolveStreamUrl = (videoId, {int clientStartIndex = 0}) async {
+        return AudioStreamResult(
+          url: Uri.parse('https://example.com/ios_140.m4a'),
+          headers: {},
+          totalBytes: 2500000,
+          contentType: 'audio/mp4',
+          codec: 'mp4a.40.2',
+          clientName: 'ios',
+          tag: 140,
+          seekSupported: true,
+        );
+      };
+
+      mockPlayer.onSetAudioSource = (source, {preload = true, initialPosition, initialIndex}) async {
+        throw PlatformException(code: '0', message: 'Source error 403');
+      };
+
+      try {
+        await playerService.playSong(shortSong);
+      } catch (_) {}
+
+      final resolveLogs =
+          logs.where((l) => l.contains('[AudioPlayerService] RESOLVE-OK')).toList();
+      expect(resolveLogs, isNotEmpty);
+      expect(resolveLogs.first, contains('client=ios'));
+      expect(resolveLogs.first, contains('itag=140'));
+      expect(resolveLogs.first, contains('seekSupported=true'));
+
+      final diagLogs =
+          logs.where((l) => l.contains('[AudioPlayerService] DIAGNOSIS')).toList();
+      expect(diagLogs, isNotEmpty);
+      expect(diagLogs.first, contains('client=ios'));
+      expect(diagLogs.first, contains('itag=140'));
+      expect(diagLogs.first, isNot(contains('client=androidSdkless')));
+    });
+
+    test('seek pending > 45 detik membersihkan _pendingSeekTarget sehingga _handlePlaybackError dan track-end tidak di-skip', () async {
+      final logs = <String>[];
+      final originalDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+      addTearDown(() {
+        debugPrint = originalDebugPrint;
+      });
+
+      youTubeService.onResolveStreamUrl = (videoId, {int clientStartIndex = 0}) async {
+        return AudioStreamResult(
+          url: Uri.parse('https://example.com/ok_$clientStartIndex.m4a'),
+          headers: {},
+          totalBytes: 2000000,
+          contentType: 'audio/mp4',
+          codec: 'mp4a.40.2',
+          clientName: 'androidSdkless',
+          tag: 140,
+          seekSupported: true,
+        );
+      };
+
+      // Kasus 1: Pending seek masih < 45 detik -> _handlePlaybackError WAJIB di-skip
+      final localPlayer = MockAudioPlayerForSeekAndFocus();
+      localPlayer.setMockDuration(const Duration(seconds: 180));
+      final localHandler = SetelAudioHandler();
+      final freshService = AudioPlayerServiceImpl(
+        player: localPlayer,
+        audioHandler: localHandler,
+        youTubeService: youTubeService,
+        testInterruptionStream: interruptionController.stream,
+        seekTimeout: const Duration(seconds: 120),
+        clock: () => fakeNow,
+      );
+      addTearDown(freshService.dispose);
+
+      await freshService.playSong(shortSong);
+      localPlayer.emitState(playing: true);
+
+      final seek1Completer = Completer<void>();
+      localPlayer.onSeek = (_) => seek1Completer.future;
+      addTearDown(() {
+        if (!seek1Completer.isCompleted) seek1Completer.complete();
+      });
+
+      final seek1Future = freshService.seek(const Duration(seconds: 60));
+      await pumpEventQueue();
+
+      fakeNow = fakeNow.add(const Duration(seconds: 10));
+      localPlayer.emitPlaybackError(
+          PlatformException(code: '0', message: 'Mid-seek transient error'));
+      await pumpEventQueue();
+      expect(
+        logs.any((l) => l.contains('RECOVERY-SKIP: _handlePlaybackError dilewati')),
+        isTrue,
+      );
+      if (!seek1Completer.isCompleted) seek1Completer.complete();
+      await seek1Future;
+
+      // Kasus 2: Pending seek > 45 detik -> guard dibersihkan dan _handlePlaybackError BERJALAN
+      logs.clear();
+      final beforeStaleCount = youTubeService.resolveStreamUrlCallCount;
+      final seek2Completer = Completer<void>();
+      localPlayer.onSeek = (_) => seek2Completer.future;
+      addTearDown(() {
+        if (!seek2Completer.isCompleted) seek2Completer.complete();
+      });
+
+      final seek2Future = freshService.seek(const Duration(seconds: 60));
+      await pumpEventQueue();
+
+      fakeNow = fakeNow.add(const Duration(seconds: 50));
+      localPlayer.emitPlaybackError(
+          PlatformException(code: '0', message: 'Stalled stream error'));
+      await pumpEventQueue();
+
+      expect(logs.any((l) => l.contains('SEEK-TIMEOUT')), isTrue);
+      expect(
+        logs.any((l) => l.contains('RECOVERY-SKIP: _handlePlaybackError dilewati')),
+        isFalse,
+      );
+      expect(youTubeService.resolveStreamUrlCallCount, greaterThan(beforeStaleCount));
+      if (!seek2Completer.isCompleted) seek2Completer.complete();
+      await seek2Future;
+
+      // Kasus 3: _handleTrackEnded pada pending seek > 45 detik TIDAK diabaikan
+      logs.clear();
+      final seek3Completer = Completer<void>();
+      localPlayer.onSeek = (_) => seek3Completer.future;
+      addTearDown(() {
+        if (!seek3Completer.isCompleted) seek3Completer.complete();
+      });
+
+      final seek3Future = freshService.seek(const Duration(seconds: 60));
+      await pumpEventQueue();
+      fakeNow = fakeNow.add(const Duration(seconds: 50));
+      localPlayer.setMockPosition(const Duration(seconds: 10));
+      localPlayer.emitProcessingState(ja.ProcessingState.completed);
+      await pumpEventQueue();
+
+      expect(
+        logs.any((l) => l.contains('TRACK-END diabaikan')),
+        isFalse,
+      );
+      expect(logs.any((l) => l.contains('TRACK-END videoId=v19_short')), isTrue);
+
+      if (!seek3Completer.isCompleted) seek3Completer.complete();
+      await seek3Future;
+    });
+
+    test('seek recovery gagal total di kedua attempt menyetel playbackError & memancarkan state sebelum throw', () async {
+      await playerService.playSong(shortSong);
+      mockPlayer.emitState(playing: true);
+      await pumpEventQueue();
+
+      final states = <PlayerState>[];
+      final sub = playerService.playerState.listen(states.add);
+      addTearDown(sub.cancel);
+
+      mockPlayer.onSeek = (_) async {
+        throw PlatformException(code: '0', message: 'Source error seek');
+      };
+      mockPlayer.onSetAudioSource = (source, {preload = true, initialPosition, initialIndex}) async {
+        throw PlatformException(code: '0', message: 'Source error load');
+      };
+
+      await expectLater(
+        () => playerService.seek(const Duration(seconds: 45)),
+        throwsA(isA<AppException>()),
+      );
+      await pumpEventQueue();
+
+      expect(playerService.playbackError, isNotNull);
+      expect(states, isNotEmpty);
+      expect(states.last.playbackError, playerService.playbackError);
     });
   });
 }

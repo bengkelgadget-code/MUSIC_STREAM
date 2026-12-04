@@ -100,9 +100,37 @@ Future<int?> probeStreamTotalBytes(
   return null;
 }
 
-/// Memverifikasi apakah CDN mengizinkan request Range di tengah file (untuk seek / chapter).
-/// Mengembalikan `false` bila CDN menolak dengan HTTP 401/403/410 (mis. batas ~1 MB Android client),
-/// dan `true` apabila mendapat 206/200 (atau timeout/error non-403 agar tidak false-negative).
+Future<int> _probeByteRangeStatus(
+  HttpClient client,
+  Uri url,
+  Map<String, String> headers,
+  String rangeHeader,
+  Duration timeout,
+) async {
+  final req = await client.getUrl(url).timeout(timeout);
+  headers.forEach((k, v) => req.headers.set(k, v));
+  req.headers.set('Range', rangeHeader);
+
+  final resp = await req.close().timeout(timeout);
+  try {
+    return resp.statusCode;
+  } finally {
+    try {
+      final socket =
+          await resp.detachSocket().timeout(const Duration(seconds: 1));
+      socket.destroy();
+    } catch (_) {
+      try {
+        await resp.drain<void>().timeout(const Duration(seconds: 1));
+      } catch (_) {}
+    }
+  }
+}
+
+/// Memverifikasi apakah CDN mengizinkan request Range di mid-range DAN chunk awal (`bytes=0-1023`).
+/// Hanya HTTP 206 (Partial Content) yang dianggap seekable/terverifikasi.
+/// Mengembalikan `false` pada 401/403/410 maupun 200 (Range diabaikan),
+/// dan tetap fail-open (`true`) pada error jaringan/timeout atau file <= 1.2 MB.
 Future<bool> probeStreamMidRangeSupport(
   Uri url,
   Map<String, String> headers,
@@ -124,28 +152,31 @@ Future<bool> probeStreamMidRangeSupport(
     client = httpClient ?? HttpClient();
     client.connectionTimeout = timeout;
 
-    final req = await client.getUrl(url).timeout(timeout);
-    headers.forEach((k, v) => req.headers.set(k, v));
-    req.headers.set('Range', 'bytes=$offset-$offset');
+    final probes = <({String label, String range})>[
+      (label: 'mid-range', range: 'bytes=$offset-$offset'),
+      (label: 'chunk-0', range: 'bytes=0-1023'),
+    ];
 
-    final resp = await req.close().timeout(timeout);
-    try {
-      if (resp.statusCode == 403 ||
-          resp.statusCode == 401 ||
-          resp.statusCode == 410) {
+    for (final probe in probes) {
+      final statusCode = await _probeByteRangeStatus(
+        client,
+        url,
+        headers,
+        probe.range,
+        timeout,
+      );
+      if (statusCode == 403 || statusCode == 401 || statusCode == 410) {
         debugPrint(
-            '[$logTag] probe mid-range itag=${tag ?? 'unknown'} videoId=$videoId offset=$offset -> HTTP ${resp.statusCode} (seek diblokir)');
+            '[$logTag] probe ${probe.label} itag=${tag ?? 'unknown'} videoId=$videoId range=${probe.range} -> HTTP $statusCode (seek/play diblokir)');
         return false;
       }
-      return true;
-    } finally {
-      try {
-        final socket = await resp.detachSocket();
-        socket.destroy();
-      } catch (_) {
-        await resp.drain().catchError((_) {});
+      if (statusCode != HttpStatus.partialContent) {
+        debugPrint(
+            '[$logTag] probe ${probe.label} itag=${tag ?? 'unknown'} videoId=$videoId range=${probe.range} -> HTTP $statusCode (bukan 206, Range diabaikan)');
+        return false;
       }
     }
+    return true;
   } catch (e) {
     debugPrint(
         '[$logTag] probe mid-range itag=${tag ?? 'unknown'} error non-fatal: $e');

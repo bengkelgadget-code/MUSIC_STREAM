@@ -169,6 +169,8 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   int? _activeStreamTotalBytes;
   bool _activeStreamIsOpus = false;
   String _activeStreamClientName = '';
+  int _activeStreamTag = 0;
+  bool? _activeStreamSeekSupported;
   bool _pausedByUser = false;
   bool _hasActiveSource = false;
   ProcessingState? _lastKnownProcessingState;
@@ -176,9 +178,149 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   String? _chaptersCheckedVideoId;
   Duration _lastKnownPosition = Duration.zero;
   Duration? _pendingSeekTarget;
+  DateTime? _pendingSeekStartedAt;
+  static const Duration _pendingSeekMaxAge = Duration(seconds: 45);
   int _seekGeneration = 0;
   DateTime? _lastRecoverySuccessTime;
   final Duration _seekTimeout;
+  final DateTime Function() _clock;
+
+  void _setPendingSeek(Duration target) {
+    _pendingSeekTarget = target;
+    _pendingSeekStartedAt = _clock();
+  }
+
+  void _clearPendingSeek() {
+    _pendingSeekTarget = null;
+    _pendingSeekStartedAt = null;
+  }
+
+  /// Mengembalikan true bila masih ada seek aktif yang belum melewati batas 45 detik.
+  /// Bila pending > 45 detik, guard dibersihkan agar antrean tidak macet.
+  bool _hasFreshPendingSeek() {
+    final target = _pendingSeekTarget;
+    if (target == null) return false;
+    final startedAt = _pendingSeekStartedAt;
+    if (startedAt != null &&
+        _clock().difference(startedAt) > _pendingSeekMaxAge) {
+      debugPrint(
+          '[AudioPlayerService] SEEK-TIMEOUT: pending seek ($target) melewati 45 dtk, membersihkan guard.');
+      _clearPendingSeek();
+      return false;
+    }
+    return true;
+  }
+
+  void _recordActiveStream(AudioStreamResult stream) {
+    _activeStreamIsOpus = stream.isOpus;
+    _activeStreamTotalBytes = stream.totalBytes;
+    _activeStreamClientName = stream.clientName;
+    _activeStreamTag = stream.tag;
+    _activeStreamSeekSupported = stream.seekSupported;
+  }
+
+  int _nextClientStartIndex(
+    String? failedClientName, {
+    bool blockedBy403 = false,
+  }) {
+    if (!blockedBy403 ||
+        failedClientName == null ||
+        failedClientName.isEmpty) {
+      return 0;
+    }
+    final idx = YouTubeServiceImpl.findClientIndex(failedClientName);
+    if (idx < 0) return 0;
+    final totalClients = YouTubeServiceImpl.getOrderedStreamClients().length;
+    return totalClients > 0 ? (idx + 1) % totalClients : 0;
+  }
+
+  void _logResolveOk(String videoId, AudioStreamResult stream, Stopwatch sw) {
+    debugPrint(
+        '[AudioPlayerService] RESOLVE-OK videoId=$videoId client=${stream.clientName} itag=${stream.tag} seekSupported=${stream.seekSupported} totalBytes=${stream.totalBytes} durasiResolveMs=${sw.elapsedMilliseconds}');
+  }
+
+  void _logPlaybackDiagnosis(
+    String videoId, {
+    required String defaultStage,
+    AudioStreamResult? stream,
+    ChunkErrorInfo? chunkErr,
+  }) {
+    final err = YouTubeAudioSource.lastChunkError ?? chunkErr;
+    String stage = defaultStage;
+    String httpStatus = '-';
+    if (err != null) {
+      stage = (err.range.startsWith('0-') || err.range.startsWith('bytes=0-'))
+          ? 'chunk-pertama'
+          : 'tengah';
+      if (err.statusCode != null) {
+        httpStatus = '${err.statusCode}';
+      }
+    }
+    final client = (stream != null && stream.clientName.isNotEmpty)
+        ? stream.clientName
+        : (_activeStreamClientName.isNotEmpty
+            ? _activeStreamClientName
+            : 'unknown');
+    final itag = stream?.tag ?? _activeStreamTag;
+    final seekSupported = stream?.seekSupported ?? _activeStreamSeekSupported;
+    debugPrint(
+        '[AudioPlayerService] DIAGNOSIS videoId=$videoId stage=$stage client=$client itag=$itag seekSupported=$seekSupported http=$httpStatus');
+  }
+
+  Future<AudioStreamResult> _loadRecoveryStreamWithOneRetry({
+    required Song song,
+    required Duration position,
+    required int initialClientStartIndex,
+    required String logTag,
+  }) async {
+    final sw0 = Stopwatch()..start();
+    var stream = await _youTubeService.resolveStreamUrl(
+      song.videoId,
+      clientStartIndex: initialClientStartIndex,
+    );
+    sw0.stop();
+    _logResolveOk(song.videoId, stream, sw0);
+    _recordActiveStream(stream);
+    var audioSource = _createAudioSource(song, stream);
+
+    int attempt = 0;
+    while (true) {
+      try {
+        await _player.setAudioSource(audioSource, initialPosition: position);
+        await _player.play();
+        return stream;
+      } catch (loadErr) {
+        attempt++;
+        if (attempt >= 2) {
+          debugPrint(
+              '[AudioPlayerService] $logTag gagal setAudioSource/play client=${stream.clientName} itag=${stream.tag}: $loadErr');
+          rethrow;
+        }
+        final nextIdx =
+            _nextClientStartIndex(stream.clientName, blockedBy403: true);
+        final swRetry = Stopwatch()..start();
+        if (stream.isOpus) {
+          debugPrint(
+              '[AudioPlayerService] $logTag Opus gagal client=${stream.clientName} itag=${stream.tag} ($loadErr), fallback 1x Non-Opus clientStartIndex=$nextIdx...');
+          stream = await _youTubeService.resolveNonOpusStream(
+            song.videoId,
+            clientStartIndex: nextIdx,
+          );
+        } else {
+          debugPrint(
+              '[AudioPlayerService] $logTag stream gagal client=${stream.clientName} itag=${stream.tag} ($loadErr), retry 1x clientStartIndex=$nextIdx...');
+          stream = await _youTubeService.resolveStreamUrl(
+            song.videoId,
+            clientStartIndex: nextIdx,
+          );
+        }
+        swRetry.stop();
+        _logResolveOk(song.videoId, stream, swRetry);
+        _recordActiveStream(stream);
+        audioSource = _createAudioSource(song, stream);
+      }
+    }
+  }
 
   void _beginRecovery() {
     _isRecoveringPlayback = true;
@@ -234,6 +376,8 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   }
 
   YouTubeAudioSource _createAudioSource(Song song, AudioStreamResult streamInfo) {
+    // Reset error chunk static agar 403 basi dari lagu/attempt sebelumnya tidak memutar klien salah.
+    YouTubeAudioSource.resetLastChunkError();
     return YouTubeAudioSource(
       uri: streamInfo.url,
       headers: streamInfo.headers,
@@ -245,12 +389,12 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       clientName: streamInfo.clientName,
       isOpus: streamInfo.isOpus,
       onReResolveUrl: ({bool fallbackNonOpus = false}) async {
-        final idx = YouTubeServiceImpl.findClientIndex(streamInfo.clientName);
         final blockedBy403 =
             YouTubeAudioSource.lastChunkError?.statusCode == 403;
-        final nextStartIndex = (blockedBy403 && idx >= 0)
-            ? (idx + 1) % YouTubeServiceImpl.streamClients.length
-            : 0;
+        final nextStartIndex = _nextClientStartIndex(
+          streamInfo.clientName,
+          blockedBy403: blockedBy403,
+        );
         if (fallbackNonOpus) {
           final nonOpus = await _youTubeService.resolveNonOpusStream(
             song.videoId,
@@ -317,13 +461,15 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     Connectivity? connectivity,
     Stream<AudioInterruptionEvent>? testInterruptionStream,
     Duration seekTimeout = const Duration(seconds: 12),
+    DateTime Function()? clock,
   })  : _player = player ?? AudioPlayer(),
         _youTubeService = youTubeService,
         _audioHandler = audioHandler,
         _libraryService = libraryService,
         _cacheService = cacheService,
         _connectivity = connectivity ?? Connectivity(),
-        _seekTimeout = seekTimeout {
+        _seekTimeout = seekTimeout,
+        _clock = clock ?? DateTime.now {
     _initListeners();
     _connectAudioHandler();
     if (testInterruptionStream != null) {
@@ -400,62 +546,30 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                 debugPrint(
                     '[AudioPlayerService] FOCUS: recovery dimulai untuk videoId: ${song.videoId} pada posisi: $targetPos');
                 try {
-                  var stream = await _youTubeService.resolveStreamUrl(
-                    song.videoId,
-                    clientStartIndex: 0,
+                  final initialIdx = _nextClientStartIndex(
+                    _activeStreamClientName,
+                    blockedBy403: _activeStreamClientName.isNotEmpty,
                   );
-                  var audioSource = _createAudioSource(song, stream);
-                  int attempt = 0;
-                  while (true) {
-                    try {
-                      await _player.setAudioSource(audioSource, initialPosition: targetPos);
-                      await _player.play();
-                      _activeStreamIsOpus = stream.isOpus;
-                      _activeStreamTotalBytes = stream.totalBytes;
-                      _activeStreamClientName = stream.clientName;
-                      _hasActiveSource = true;
-                      _lastKnownProcessingState = ProcessingState.ready;
-                      if (targetPos > Duration.zero) {
-                        _lastKnownPosition = targetPos;
-                      }
-                      _recoveryAttempts = 0;
-                      _lastRecoverySuccessTime = DateTime.now();
-                      YouTubeAudioSource.resetLastChunkError();
-                      clearPlaybackError();
-                      debugPrint(
-                          '[AudioPlayerService] FOCUS: recovery berhasil pada posisi $targetPos');
-                      break;
-                    } catch (loadErr) {
-                      attempt++;
-                      if (attempt >= 2) rethrow;
-                      if (stream.isOpus) {
-                        debugPrint(
-                            '[AudioPlayerService] FOCUS: recovery Opus gagal ($loadErr), fallback 1x Non-Opus (AAC)...');
-                        stream = await _youTubeService.resolveNonOpusStream(
-                          song.videoId,
-                          clientStartIndex: 0,
-                        );
-                        _activeStreamIsOpus = stream.isOpus;
-                        _activeStreamTotalBytes = stream.totalBytes;
-                        _activeStreamClientName = stream.clientName;
-                        audioSource = _createAudioSource(song, stream);
-                      } else {
-                        debugPrint(
-                            '[AudioPlayerService] FOCUS: recovery stream gagal ($loadErr), retry 1x URL segar...');
-                        stream = await _youTubeService.resolveStreamUrl(
-                          song.videoId,
-                          clientStartIndex: 0,
-                        );
-                        _activeStreamIsOpus = stream.isOpus;
-                        _activeStreamTotalBytes = stream.totalBytes;
-                        _activeStreamClientName = stream.clientName;
-                        audioSource = _createAudioSource(song, stream);
-                      }
-                    }
+                  await _loadRecoveryStreamWithOneRetry(
+                    song: song,
+                    position: targetPos,
+                    initialClientStartIndex: initialIdx,
+                    logTag: 'FOCUS',
+                  );
+                  _hasActiveSource = true;
+                  _lastKnownProcessingState = ProcessingState.ready;
+                  if (targetPos > Duration.zero) {
+                    _lastKnownPosition = targetPos;
                   }
+                  _recoveryAttempts = 0;
+                  _lastRecoverySuccessTime = _clock();
+                  YouTubeAudioSource.resetLastChunkError();
+                  clearPlaybackError();
+                  debugPrint(
+                      '[AudioPlayerService] FOCUS: recovery berhasil pada posisi $targetPos');
                 } catch (recoveryErr) {
                   debugPrint(
-                      '[AudioPlayerService] FOCUS-RESUME-FAIL videoId: ${song.videoId} error: $recoveryErr');
+                      '[AudioPlayerService] FOCUS-RESUME-FAIL videoId: ${song.videoId} client=$_activeStreamClientName itag=$_activeStreamTag error: $recoveryErr');
                   await _stopPlayerPreservingPosition(fallbackPosition: targetPos);
                   _playbackError =
                       'Pemutaran terhenti oleh notifikasi lain dan tidak bisa dilanjutkan otomatis. Tekan play untuk mencoba lagi.';
@@ -708,7 +822,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         '[AudioPlayerService] track error: videoId: ${song?.videoId}, title: ${song?.title}, position: $currentPos, error: $error\n$stackTrace');
 
     if (song == null) return;
-    if (_pendingSeekTarget != null) {
+    if (_hasFreshPendingSeek()) {
       debugPrint(
           '[AudioPlayerService] RECOVERY-SKIP: _handlePlaybackError dilewati karena seek($_pendingSeekTarget) sedang aktif menangani error');
       return;
@@ -719,9 +833,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       return;
     }
 
+    final initialChunkErr = YouTubeAudioSource.lastChunkError;
+
     if (_recoveryAttempts >= 1 &&
         _lastRecoverySuccessTime != null &&
-        DateTime.now().difference(_lastRecoverySuccessTime!) >
+        _clock().difference(_lastRecoverySuccessTime!) >
             const Duration(seconds: 5)) {
       _recoveryAttempts = 0;
     }
@@ -732,62 +848,31 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       debugPrint(
           '[AudioPlayerService] Mencoba auto-resume pemutaran untuk videoId: ${song.videoId} pada posisi $currentPos...');
       try {
-        var stream = await _youTubeService.resolveStreamUrl(
-          song.videoId,
-          clientStartIndex: 0,
+        final initialIdx = _nextClientStartIndex(
+          _activeStreamClientName,
+          blockedBy403: _activeStreamClientName.isNotEmpty,
         );
-        var audioSource = _createAudioSource(song, stream);
-        int attempt = 0;
-        while (true) {
-          try {
-            await _player.setAudioSource(audioSource, initialPosition: currentPos);
-            await _player.play();
-            _activeStreamIsOpus = stream.isOpus;
-            _activeStreamTotalBytes = stream.totalBytes;
-            _activeStreamClientName = stream.clientName;
-            _hasActiveSource = true;
-            _lastKnownProcessingState = ProcessingState.ready;
-            if (currentPos > Duration.zero) {
-              _lastKnownPosition = currentPos;
-            }
-            _recoveryAttempts = 0;
-            _lastRecoverySuccessTime = DateTime.now();
-            YouTubeAudioSource.resetLastChunkError();
-            clearPlaybackError();
-            debugPrint(
-                '[AudioPlayerService] Auto-resume berhasil untuk videoId: ${song.videoId} pada posisi $currentPos');
-            return;
-          } catch (loadErr) {
-            attempt++;
-            if (attempt >= 2) rethrow;
-            if (stream.isOpus) {
-              debugPrint(
-                  '[AudioPlayerService] Auto-resume Opus gagal ($loadErr), fallback 1x Non-Opus (AAC)...');
-              stream = await _youTubeService.resolveNonOpusStream(
-                song.videoId,
-                clientStartIndex: 0,
-              );
-              _activeStreamIsOpus = stream.isOpus;
-              _activeStreamTotalBytes = stream.totalBytes;
-              _activeStreamClientName = stream.clientName;
-              audioSource = _createAudioSource(song, stream);
-            } else {
-              debugPrint(
-                  '[AudioPlayerService] Auto-resume stream gagal ($loadErr), retry 1x URL segar...');
-              stream = await _youTubeService.resolveStreamUrl(
-                song.videoId,
-                clientStartIndex: 0,
-              );
-              _activeStreamIsOpus = stream.isOpus;
-              _activeStreamTotalBytes = stream.totalBytes;
-              _activeStreamClientName = stream.clientName;
-              audioSource = _createAudioSource(song, stream);
-            }
-          }
+        await _loadRecoveryStreamWithOneRetry(
+          song: song,
+          position: currentPos,
+          initialClientStartIndex: initialIdx,
+          logTag: 'Auto-resume',
+        );
+        _hasActiveSource = true;
+        _lastKnownProcessingState = ProcessingState.ready;
+        if (currentPos > Duration.zero) {
+          _lastKnownPosition = currentPos;
         }
+        _recoveryAttempts = 0;
+        _lastRecoverySuccessTime = _clock();
+        YouTubeAudioSource.resetLastChunkError();
+        clearPlaybackError();
+        debugPrint(
+            '[AudioPlayerService] Auto-resume berhasil untuk videoId: ${song.videoId} pada posisi $currentPos');
+        return;
       } catch (recoveryErr) {
         debugPrint(
-            '[AudioPlayerService] Auto-resume gagal untuk videoId: ${song.videoId}: $recoveryErr');
+            '[AudioPlayerService] Auto-resume gagal untuk videoId: ${song.videoId} client=$_activeStreamClientName itag=$_activeStreamTag: $recoveryErr');
       } finally {
         _endRecovery();
       }
@@ -803,24 +888,16 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       processingState: ProcessingState.idle,
     );
 
-    final chunkErr = YouTubeAudioSource.lastChunkError;
-    String stage = 'tengah';
-    String httpStatus = '-';
-    if (chunkErr != null) {
-      stage = (chunkErr.range.startsWith('0-') || chunkErr.range.startsWith('bytes=0-'))
-          ? 'chunk-pertama'
-          : 'tengah';
-      if (chunkErr.statusCode != null) {
-        httpStatus = '${chunkErr.statusCode}';
-      }
-    }
-    debugPrint(
-        '[AudioPlayerService] DIAGNOSIS videoId=${song.videoId} stage=$stage client=androidSdkless http=$httpStatus');
+    _logPlaybackDiagnosis(
+      song.videoId,
+      defaultStage: 'tengah',
+      chunkErr: initialChunkErr,
+    );
 
     final classifiedError = classifyPlaybackError(
       error,
       songTitle: song.title,
-      lastChunkError: chunkErr,
+      lastChunkError: YouTubeAudioSource.lastChunkError ?? initialChunkErr,
       hasSuccessfulPlayThisSession: _hasSuccessfulPlayThisSession,
     );
     _playbackError = classifiedError;
@@ -885,7 +962,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
 
       // Bila seek sedang berlangsung ke target yang bukan akhir lagu,
       // state completed berasal dari seek/EOF sementara — serahkan pemulihan ke seek().
-      if (!fromUserSeekEnd && _pendingSeekTarget != null) {
+      if (!fromUserSeekEnd && _hasFreshPendingSeek()) {
         if (dur == Duration.zero ||
             _pendingSeekTarget! < dur - const Duration(seconds: 5)) {
           debugPrint(
@@ -1048,11 +1125,13 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
 
     // Reset chapter state untuk lagu baru
     _seekGeneration++;
-    _pendingSeekTarget = null;
+    _clearPendingSeek();
     _chapters = [];
     _chapterIndex = -1;
     _chaptersCheckedVideoId = null;
     _activeStreamClientName = '';
+    _activeStreamTag = 0;
+    _activeStreamSeekSupported = null;
     _emitState();
 
     // Jika lagu merupakan kompilasi (>10 menit), muat chapters secara lazy (dari cache/box dulu)
@@ -1094,6 +1173,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
 
     // 2. Alur: resolveStreamUrl(videoId) → cek cache → just_audio.setUrl → play → recordPlay
     AudioStreamResult? activeStream;
+    ChunkErrorInfo? latestChunkErr;
     try {
       File? cachedFile;
       if (_cacheService != null) {
@@ -1107,6 +1187,9 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         debugPrint('Memutar dari cache lokal offline: ${cachedFile.path}');
         _activeStreamIsOpus = false;
         _activeStreamTotalBytes = cachedFile.lengthSync();
+        _activeStreamClientName = 'cache';
+        _activeStreamTag = 0;
+        _activeStreamSeekSupported = true;
         await _player.setFilePath(cachedFile.path, initialPosition: initPos);
         await _player.play();
       } else {
@@ -1130,11 +1213,12 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         debugPrint(
             'Cache miss. Me-resolve stream YouTube audio untuk videoId: ${song.videoId}');
 
+        final resolveSw = Stopwatch()..start();
         var stream = await _youTubeService.resolveStreamUrl(song.videoId);
+        resolveSw.stop();
+        _logResolveOk(song.videoId, stream, resolveSw);
         activeStream = stream;
-        _activeStreamIsOpus = stream.isOpus;
-        _activeStreamTotalBytes = stream.totalBytes;
-        _activeStreamClientName = stream.clientName;
+        _recordActiveStream(stream);
 
         var audioSource = _createAudioSource(song, stream);
 
@@ -1146,49 +1230,53 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             break;
           } catch (loadErr) {
             loadAttempt++;
+            latestChunkErr = YouTubeAudioSource.lastChunkError ?? latestChunkErr;
             if (loadAttempt >= 2) {
               debugPrint(
-                  '[AudioPlayerService] setAudioSource/play gagal setelah attempt $loadAttempt: $loadErr');
+                  '[AudioPlayerService] setAudioSource/play gagal setelah attempt $loadAttempt (client=${stream.clientName}, itag=${stream.tag}): $loadErr');
               rethrow;
             }
 
             if (_isSourceError(loadErr) || loadErr is AppException) {
+              final nextClientIdx =
+                  _nextClientStartIndex(stream.clientName, blockedBy403: true);
+              final retrySw = Stopwatch()..start();
               if (stream.isOpus) {
                 debugPrint(
-                    '[AudioPlayerService] Stream Opus gagal ($loadErr), fallback 1x ke Non-Opus (AAC)...');
+                    '[AudioPlayerService] Stream Opus gagal client=${stream.clientName} itag=${stream.tag} ($loadErr), fallback 1x ke Non-Opus (AAC) clientStartIndex=$nextClientIdx...');
                 try {
                   stream = await _youTubeService.resolveNonOpusStream(
                     song.videoId,
-                    clientStartIndex: 0,
+                    clientStartIndex: nextClientIdx,
                   );
+                  retrySw.stop();
+                  _logResolveOk(song.videoId, stream, retrySw);
                   activeStream = stream;
-                  _activeStreamIsOpus = stream.isOpus;
-                  _activeStreamTotalBytes = stream.totalBytes;
-                  _activeStreamClientName = stream.clientName;
+                  _recordActiveStream(stream);
                   audioSource = _createAudioSource(song, stream);
                   continue;
                 } catch (fallbackErr) {
                   debugPrint(
-                      '[AudioPlayerService] Fallback Non-Opus gagal: $fallbackErr');
+                      '[AudioPlayerService] Fallback Non-Opus gagal (client=${stream.clientName}, itag=${stream.tag}): $fallbackErr');
                   rethrow;
                 }
               } else {
                 debugPrint(
-                    '[AudioPlayerService] Stream gagal ($loadErr), retry 1x dengan URL segar (clientStartIndex: 0)...');
+                    '[AudioPlayerService] Stream gagal client=${stream.clientName} itag=${stream.tag} ($loadErr), retry 1x dengan URL segar (clientStartIndex: $nextClientIdx)...');
                 try {
                   stream = await _youTubeService.resolveStreamUrl(
                     song.videoId,
-                    clientStartIndex: 0,
+                    clientStartIndex: nextClientIdx,
                   );
+                  retrySw.stop();
+                  _logResolveOk(song.videoId, stream, retrySw);
                   activeStream = stream;
-                  _activeStreamIsOpus = stream.isOpus;
-                  _activeStreamTotalBytes = stream.totalBytes;
-                  _activeStreamClientName = stream.clientName;
+                  _recordActiveStream(stream);
                   audioSource = _createAudioSource(song, stream);
                   continue;
                 } catch (retryErr) {
                   debugPrint(
-                      '[AudioPlayerService] Retry stream gagal: $retryErr');
+                      '[AudioPlayerService] Retry stream gagal (client=${stream.clientName}, itag=${stream.tag}): $retryErr');
                   rethrow;
                 }
               }
@@ -1273,26 +1361,20 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         }
       }
 
-      final chunkErr = YouTubeAudioSource.lastChunkError;
-      String stage = 'load';
-      String httpStatus = '-';
-      if (chunkErr != null) {
-        stage = (chunkErr.range.startsWith('0-') || chunkErr.range.startsWith('bytes=0-'))
-            ? 'chunk-pertama'
-            : 'tengah';
-        if (chunkErr.statusCode != null) {
-          httpStatus = '${chunkErr.statusCode}';
-        }
-      }
-      final cName = activeStream?.clientName ?? 'androidSdkless';
-      debugPrint(
-          '[AudioPlayerService] DIAGNOSIS videoId=${song.videoId} stage=$stage client=$cName http=$httpStatus');
+      final effectiveChunkErr =
+          YouTubeAudioSource.lastChunkError ?? latestChunkErr;
+      _logPlaybackDiagnosis(
+        song.videoId,
+        defaultStage: 'load',
+        stream: activeStream,
+        chunkErr: effectiveChunkErr,
+      );
 
       // 4. Klasifikasi error berdasarkan tipe
       final classifiedError = classifyPlaybackError(
         e,
         songTitle: song.title,
-        lastChunkError: chunkErr,
+        lastChunkError: effectiveChunkErr,
         hasSuccessfulPlayThisSession: _hasSuccessfulPlayThisSession,
       );
       _playbackError = classifiedError;
@@ -1539,17 +1621,16 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     Duration position,
     int attempt,
   ) async {
+    _recordActiveStream(stream);
     final audioSource = _createAudioSource(song, stream);
     _pausedByUser = false;
     _completedTrackPendingReplay = false;
     await _player.setAudioSource(audioSource, initialPosition: position);
     await _player.play();
-    _activeStreamIsOpus = stream.isOpus;
-    _activeStreamTotalBytes = stream.totalBytes;
-    _activeStreamClientName = stream.clientName;
     _hasActiveSource = true;
     _lastKnownProcessingState = ProcessingState.ready;
-    debugPrint('[AudioPlayerService] SEEK-RECOVERY attempt=$attempt result=ok');
+    debugPrint(
+        '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt client=${stream.clientName} itag=${stream.tag} result=ok');
     _onSeekSucceeded(position);
   }
 
@@ -1568,7 +1649,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         '[AudioPlayerService] SEEK from=$posFrom to=$position duration=$dur videoId=${song?.videoId}');
 
     final mySeekGen = ++_seekGeneration;
-    _pendingSeekTarget = position;
+    _setPendingSeek(position);
     try {
       if (song != null && _lastKnownProcessingState == ProcessingState.loading) {
         try {
@@ -1685,62 +1766,67 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       try {
         int attempt = 1;
         AudioStreamResult? stream;
-        final blockedIdx =
-            YouTubeServiceImpl.findClientIndex(_activeStreamClientName);
-        final firstStartIdx =
-            (YouTubeAudioSource.lastChunkError?.statusCode == 403 &&
-                    blockedIdx >= 0)
-                ? (blockedIdx + 1) % YouTubeServiceImpl.streamClients.length
-                : 0;
+        AudioStreamResult? fallbackStream;
+        final initialSeekChunkErr = YouTubeAudioSource.lastChunkError;
+        final firstStartIdx = _nextClientStartIndex(
+          _activeStreamClientName,
+          blockedBy403: initialSeekChunkErr?.statusCode == 403,
+        );
         try {
           await _player.stop();
         } catch (_) {}
         try {
+          final sw1 = Stopwatch()..start();
           stream = await _youTubeService.resolveStreamUrl(
             song.videoId,
             clientStartIndex: firstStartIdx,
           );
+          sw1.stop();
+          _logResolveOk(song.videoId, stream, sw1);
           if (_seekGeneration != mySeekGen) return;
           await _loadRecoveredSeekStream(song, stream, position, attempt);
           return;
         } catch (recoverAttempt1Err) {
           if (_seekGeneration != mySeekGen) return;
+          final failedClient = stream?.clientName ?? _activeStreamClientName;
+          final failedTag = stream?.tag ?? _activeStreamTag;
           debugPrint(
-              '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt result=fail error=$recoverAttempt1Err');
+              '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt client=$failedClient itag=$failedTag result=fail error=$recoverAttempt1Err');
           attempt = 2;
           try {
             await _player.stop();
           } catch (_) {}
           try {
             final wasOpus = stream?.isOpus ?? _activeStreamIsOpus;
-            final AudioStreamResult fallbackStream;
+            final nextIdx =
+                _nextClientStartIndex(failedClient, blockedBy403: true);
+            final sw2 = Stopwatch()..start();
             if (wasOpus) {
               debugPrint(
-                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 Opus gagal, fallback 1x Non-Opus (AAC/Muxed)...');
+                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 Opus gagal (client=$failedClient itag=$failedTag), fallback 1x Non-Opus clientStartIndex=$nextIdx...');
               fallbackStream = await _youTubeService.resolveNonOpusStream(
                 song.videoId,
-                clientStartIndex: 0,
+                clientStartIndex: nextIdx,
               );
             } else {
-              final usedIdx = YouTubeServiceImpl.findClientIndex(
-                  stream?.clientName ?? _activeStreamClientName);
-              final nextIdx = usedIdx >= 0
-                  ? (usedIdx + 1) % YouTubeServiceImpl.streamClients.length
-                  : 0;
               debugPrint(
-                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 non-Opus gagal, retry 1x clientStartIndex=$nextIdx...');
+                  '[AudioPlayerService] SEEK-RECOVERY attempt 1 non-Opus gagal (client=$failedClient itag=$failedTag), retry 1x clientStartIndex=$nextIdx...');
               fallbackStream = await _youTubeService.resolveStreamUrl(
                 song.videoId,
                 clientStartIndex: nextIdx,
               );
             }
+            sw2.stop();
+            _logResolveOk(song.videoId, fallbackStream, sw2);
             if (_seekGeneration != mySeekGen) return;
             await _loadRecoveredSeekStream(
                 song, fallbackStream, position, attempt);
             return;
           } catch (recoverAttempt2Err) {
+            final errClient = fallbackStream?.clientName ?? failedClient;
+            final errTag = fallbackStream?.tag ?? failedTag;
             debugPrint(
-                '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt result=fail error=$recoverAttempt2Err');
+                '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt client=$errClient itag=$errTag result=fail error=$recoverAttempt2Err');
             await _stopPlayerPreservingPosition(fallbackPosition: position);
             _audioHandler.updatePlaybackState(
               isPlaying: false,
@@ -1751,7 +1837,8 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             final classified = classifyPlaybackError(
               recoverAttempt2Err,
               songTitle: song.title,
-              lastChunkError: YouTubeAudioSource.lastChunkError,
+              lastChunkError:
+                  YouTubeAudioSource.lastChunkError ?? initialSeekChunkErr,
               hasSuccessfulPlayThisSession: _hasSuccessfulPlayThisSession,
             );
             _playbackError = classified;
@@ -1764,7 +1851,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       }
     } finally {
       if (_seekGeneration == mySeekGen) {
-        _pendingSeekTarget = null;
+        _clearPendingSeek();
       }
     }
   }

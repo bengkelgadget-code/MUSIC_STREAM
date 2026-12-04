@@ -629,6 +629,29 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             trailing: const Icon(Icons.chevron_right, color: Colors.white38),
             onTap: () => _showStreamFormatDialog(context),
           ),
+          SwitchListTile(
+            // ignore: deprecated_member_use
+            activeColor: const Color(0xFF1DB954),
+            secondary:
+                const Icon(Icons.science_outlined, color: Colors.white70),
+            title: const Text(
+              'Prioritaskan klien iOS (eksperimental — bila lagu tidak bisa diputar, matikan)',
+              style: TextStyle(color: Colors.white),
+            ),
+            subtitle: const Text(
+              'Mengutamakan klien iOS sebelum Android saat resolve stream. Matikan bila pemutaran gagal.',
+              style: TextStyle(color: Colors.white38, fontSize: 13),
+            ),
+            value: (box?.get('prefer_ios_client', defaultValue: false)
+                    as bool?) ??
+                false,
+            onChanged: (val) async {
+              if (Hive.isBoxOpen(BOX_SETTINGS)) {
+                await Hive.box(BOX_SETTINGS).put('prefer_ios_client', val);
+              }
+              setState(() {});
+            },
+          ),
           ListTile(
             leading:
                 const Icon(Icons.data_usage_outlined, color: Colors.white70),

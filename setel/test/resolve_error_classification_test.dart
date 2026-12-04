@@ -533,9 +533,9 @@ void main() {
 
       await player.playSong(song);
 
-      // Tepat 1x resolve pertama + 1x resolve ulang dengan clientStartIndex: 0
+      // Tepat 1x resolve pertama (index 0) + 1x resolve ulang merotasi ke clientStartIndex: 1
       expect(resolveCalls, 2);
-      expect(startIndices, [0, 0]);
+      expect(startIndices, [0, 1]);
 
       // Tepat 1x setAudioSource pertama + 1x retry setAudioSource
       expect(setSourceCount, 2);

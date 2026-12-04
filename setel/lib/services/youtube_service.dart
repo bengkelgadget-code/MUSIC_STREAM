@@ -194,6 +194,7 @@ class AudioStreamResult {
   final String contentType;
   final int tag;
   final String codec;
+  final bool? seekSupported;
 
   const AudioStreamResult({
     required this.url,
@@ -203,6 +204,7 @@ class AudioStreamResult {
     this.contentType = 'audio/mp4',
     this.tag = 0,
     this.codec = '',
+    this.seekSupported,
   });
 
   bool get isOpus =>
@@ -210,7 +212,7 @@ class AudioStreamResult {
 
   @override
   String toString() =>
-      'AudioStreamResult(client: $clientName, url: $url, totalBytes: $totalBytes, contentType: $contentType, tag: $tag, codec: $codec, headers: $headers)';
+      'AudioStreamResult(client: $clientName, url: $url, totalBytes: $totalBytes, contentType: $contentType, tag: $tag, codec: $codec, seekSupported: $seekSupported, headers: $headers)';
 
   @override
   bool operator ==(Object other) =>
@@ -230,8 +232,10 @@ abstract class YouTubeService {
 
   /// Resolve stream URL audio-only via youtube_explode_dart.
   /// Memilih audio-only sesuai format stream yang aktif (Tertinggi, Seimbang, atau Hemat Data).
-  /// Mengambil manifest dari SATU klien per percobaan, urutan tangga:
+  /// Mengambil manifest dari SATU klien per percobaan, urutan tangga default:
   /// (a) YoutubeApiClient.androidSdkless, (b) androidVr, (c) android, (d) ios, (e) tv.
+  /// Bila toggle Settings `prefer_ios_client` aktif (`true`), urutan menjadi `ios`-first
+  /// (eksperimental) sebelum `androidSdkless`, `androidVr`, `android`, dan `tv`.
   Future<AudioStreamResult> resolveStreamUrl(
     String videoId, {
     int clientStartIndex = 0,
@@ -577,12 +581,6 @@ class YouTubeServiceImpl implements YouTubeService {
   static final List<({YoutubeApiClient client, String name, String userAgent})>
       streamClients = [
     (
-      client: YoutubeApiClient.ios,
-      name: 'ios',
-      userAgent:
-          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    ),
-    (
       client: YoutubeApiClient.androidSdkless,
       name: 'androidSdkless',
       userAgent:
@@ -601,14 +599,60 @@ class YouTubeServiceImpl implements YouTubeService {
           'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
     ),
     (
+      client: YoutubeApiClient.ios,
+      name: 'ios',
+      userAgent:
+          'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    ),
+    (
       client: YoutubeApiClient.tv,
       name: 'tv',
       userAgent: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version,gzip(gfe)',
     ),
   ];
 
-  static int findClientIndex(String clientName) {
-    return streamClients.indexWhere((c) => c.name == clientName);
+  static bool isPreferIosClientEnabled() {
+    try {
+      if (!Hive.isBoxOpen(BOX_SETTINGS)) return false;
+      return (Hive.box(BOX_SETTINGS).get('prefer_ios_client',
+                  defaultValue: false) as bool?) ??
+              false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Susunan klien aktif: default `androidSdkless`-first, atau `ios`-first bila
+  /// toggle Hive Settings `prefer_ios_client` aktif.
+  static List<({YoutubeApiClient client, String name, String userAgent})>
+      getOrderedStreamClients({bool? preferIos}) {
+    final useIosFirst = preferIos ?? isPreferIosClientEnabled();
+    if (!useIosFirst) {
+      return List.unmodifiable(streamClients);
+    }
+    final iosClient = streamClients.firstWhere((c) => c.name == 'ios');
+    return List.unmodifiable([
+      iosClient,
+      ...streamClients.where((c) => c.name != 'ios'),
+    ]);
+  }
+
+  static int findClientIndex(String clientName, {bool? preferIos}) {
+    return getOrderedStreamClients(preferIos: preferIos)
+        .indexWhere((c) => c.name == clientName);
+  }
+
+  static List<({YoutubeApiClient client, String name, String userAgent})>
+      _rotatedClients(int clientStartIndex, {bool? preferIos}) {
+    final activeClients = getOrderedStreamClients(preferIos: preferIos);
+    final startIndex =
+        (clientStartIndex >= 0 && clientStartIndex < activeClients.length)
+            ? clientStartIndex
+            : 0;
+    return [
+      ...activeClients.sublist(startIndex),
+      ...activeClients.sublist(0, startIndex),
+    ];
   }
 
   Future<({AudioStreamResult result, bool seekSupported})>
@@ -650,6 +694,7 @@ class YouTubeServiceImpl implements YouTubeService {
         contentType: contentType,
         tag: tag,
         codec: codec,
+        seekSupported: seekSupported,
       ),
       seekSupported: seekSupported,
     );
@@ -685,15 +730,7 @@ class YouTubeServiceImpl implements YouTubeService {
     // ATURAN EMAS: Resolve stream URL audio-only via youtube_explode_dart.
     // Format dipilih sesuai pengaturan (Tertinggi, Seimbang, atau Hemat Data).
     // JANGAN simpan hasilnya ke DB.
-    final startIndex =
-        (clientStartIndex >= 0 && clientStartIndex < streamClients.length)
-            ? clientStartIndex
-            : 0;
-
-    final candidateClients = [
-      ...streamClients.sublist(startIndex),
-      ...streamClients.sublist(0, startIndex),
-    ];
+    final candidateClients = _rotatedClients(clientStartIndex);
 
     final settingsBox =
         Hive.isBoxOpen(BOX_SETTINGS) ? Hive.box(BOX_SETTINGS) : null;
@@ -899,15 +936,7 @@ class YouTubeServiceImpl implements YouTubeService {
     String videoId, {
     int clientStartIndex = 0,
   }) async {
-    final startIndex =
-        (clientStartIndex >= 0 && clientStartIndex < streamClients.length)
-            ? clientStartIndex
-            : 0;
-
-    final candidateClients = [
-      ...streamClients.sublist(startIndex),
-      ...streamClients.sublist(0, startIndex),
-    ];
+    final candidateClients = _rotatedClients(clientStartIndex);
 
     Object? lastError;
     final List<String> clientErrors = [];

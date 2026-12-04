@@ -536,5 +536,73 @@ void main() {
         await server206.close(force: true);
       }
     });
+
+    test('probeStreamMidRangeSupport mengembalikan false pada 200 (Range diabaikan) & memvalidasi bytes=0-1023', () async {
+      final server200 = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final serverChunk0Blocked =
+          await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final requestedRanges = <String>[];
+
+      server200.listen((req) {
+        req.response.statusCode = HttpStatus.ok;
+        req.response.add(List<int>.filled(1024, 7));
+        req.response.close();
+      });
+
+      serverChunk0Blocked.listen((req) {
+        final range = req.headers.value('range') ?? '';
+        requestedRanges.add(range);
+        if (range == 'bytes=0-1023') {
+          req.response.statusCode = HttpStatus.forbidden;
+        } else {
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers
+              .set('Content-Range', 'bytes 5000000-5000000/10000000');
+          req.response.add([42]);
+        }
+        req.response.close();
+      });
+
+      try {
+        final okIgnored = await probeStreamMidRangeSupport(
+          Uri.parse('http://${server200.address.host}:${server200.port}/s'),
+          {'User-Agent': 'TestUA'},
+          10000000,
+          tag: 251,
+          videoId: 'range_ignored_200',
+        );
+        expect(okIgnored, isFalse);
+
+        final chunk0Denied = await probeStreamMidRangeSupport(
+          Uri.parse(
+              'http://${serverChunk0Blocked.address.host}:${serverChunk0Blocked.port}/s'),
+          {'User-Agent': 'TestUA'},
+          10000000,
+          tag: 251,
+          videoId: 'chunk0_403',
+        );
+        expect(chunk0Denied, isFalse);
+        expect(requestedRanges, contains('bytes=5000000-5000000'));
+        expect(requestedRanges, contains('bytes=0-1023'));
+      } finally {
+        await server200.close(force: true);
+        await serverChunk0Blocked.close(force: true);
+      }
+    });
+
+    test('probeStreamMidRangeSupport tetap fail-open (true) saat error jaringan', () async {
+      final deadServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final port = deadServer.port;
+      await deadServer.close(force: true);
+
+      final result = await probeStreamMidRangeSupport(
+        Uri.parse('http://127.0.0.1:$port/s'),
+        {'User-Agent': 'TestUA'},
+        10000000,
+        tag: 251,
+        videoId: 'net_err',
+      );
+      expect(result, isTrue);
+    });
   });
 }
