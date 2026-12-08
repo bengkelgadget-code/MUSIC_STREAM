@@ -270,6 +270,41 @@ class YouTubeAudioSource extends StreamAudioSource {
         ? (requestedEnd - startByte)
         : (rangeSupported ? null : -1);
 
+    // Seek/chapter ke posisi DI LUAR akhir stream audio (start > totalBytes):
+    // JANGAN kembalikan respons kosong (contentLength <= 0 membuat proxy
+    // just_audio menutup stream -> ExoPlayer 'completed' -> seek gagal tanpa
+    // klasifikasi). Lempar SeekBeyondEofException supaya seek() masuk jalur
+    // 1B (clamp / 5 detik lebih awal / akhir lagu), bukan recovery buta yang
+    // mengulang posisi mustahil yang sama.
+    // BATASNYA sengaja '>' (bukan '>='): request yang start-nya TEPAT di EOF
+    // (start == totalBytes) adalah probe akhir-file yang sah dari just_audio
+    // dan HARUS berakhir normal dengan stream kosong (kontrak test lama
+    // 'status 416 dengan current >= totalBytes ...' — server 416 ditangani
+    // di byteStream). Seek chapter ke posisi di luar EOF selalu mendarat
+    // di start > totalBytes, jadi kasus nyatanya tetap tertangkap.
+    // Hanya bila totalBytes diketahui; bila tidak diketahui, biarkan
+    // perilaku lama (range dimatikan).
+    if (effectiveTotalBytes > 0 && startByte > effectiveTotalBytes) {
+      lastChunkError = ChunkErrorInfo(
+        videoId: videoId,
+        statusCode: 416,
+        range: '$startByte-${requestedEnd ?? effectiveTotalBytes}',
+        clientName: clientName,
+      );
+      final beyondEofErr = SeekBeyondEofException(
+        videoId: videoId,
+        range: '$startByte-${requestedEnd ?? effectiveTotalBytes}',
+        statusCode: 416,
+        totalBytes: effectiveTotalBytes,
+        message:
+            'seek-beyond-eof: posisi $startByte di luar totalBytes $effectiveTotalBytes',
+      );
+      lastChunkException = beyondEofErr;
+      debugPrint(
+          '[YouTubeAudioSource] request() start=$startByte >= totalBytes=$effectiveTotalBytes, lempar SeekBeyondEofException (videoId: $videoId)');
+      throw beyondEofErr;
+    }
+
     Stream<List<int>> byteStream() async* {
       var client = httpClient ?? HttpClient();
       client.connectionTimeout = const Duration(seconds: 10);

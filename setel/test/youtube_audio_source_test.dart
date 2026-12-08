@@ -604,5 +604,42 @@ void main() {
       );
       expect(result, isTrue);
     });
+
+    test('request() dengan start > totalBytes melempar SeekBeyondEofException, sedangkan start == totalBytes berakhir normal', () async {
+      YouTubeAudioSource.resetLastChunkError();
+      final source = YouTubeAudioSource(
+        uri: Uri.parse('https://example.com/audio.m4a'),
+        headers: {'User-Agent': 'TestUA'},
+        totalBytes: 100,
+        contentType: 'audio/mp4',
+      );
+
+      // Posisi di luar EOF: harus melempar (bukan respons kosong), supaya
+      // seek() masuk jalur 1B (clamp / 5 detik lebih awal / akhir lagu).
+      await expectLater(
+        source.request(150),
+        throwsA(isA<SeekBeyondEofException>()),
+      );
+      expect(
+        YouTubeAudioSource.lastChunkException,
+        isA<SeekBeyondEofException>(),
+      );
+      expect(YouTubeAudioSource.lastChunkError?.statusCode, 416);
+
+      // Batas persis di EOF: BUKAN error — request yang start-nya tepat di
+      // totalBytes adalah probe akhir-file yang sah dan harus berakhir
+      // normal dengan stream kosong (kontrak test lama 'status 416 dengan
+      // current >= totalBytes ...'). Yang melempar hanya start DI LUAR EOF.
+      final atEof = await source.request(100);
+      final atEofBytes = await atEof.stream
+          .fold<List<int>>([], (prev, elem) => prev..addAll(elem));
+      expect(atEofBytes, isEmpty);
+
+      // Posisi valid tidak terpengaruh (respons dibuat tanpa network).
+      final ok = await source.request(99);
+      expect(ok.contentLength, 1);
+
+      YouTubeAudioSource.resetLastChunkError();
+    });
   });
 }

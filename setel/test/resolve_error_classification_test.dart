@@ -10,6 +10,7 @@ import 'package:setel/models/song.dart';
 import 'package:setel/models/song_chapter.dart';
 import 'package:setel/services/audio_handler.dart';
 import 'package:setel/services/audio_player_service.dart';
+import 'package:setel/services/youtube_audio_source.dart';
 import 'package:setel/services/youtube_service.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
@@ -543,6 +544,73 @@ void main() {
 
       // State tidak memiliki playbackError
       expect(lastState?.playbackError, isNull);
+    });
+
+    test(
+        'onReResolveUrl mid-stream memakai klien YANG SAMA dulu (bukan rotasi) agar itag tidak berubah',
+        () async {
+      final List<int> startIndices = [];
+      final trackingYt = TrackingYouTubeService(
+        onResolve: (videoId, clientStartIndex) async {
+          startIndices.add(clientStartIndex);
+          return AudioStreamResult(
+            url: Uri.parse(
+                'https://googlevideo.com/playback_$clientStartIndex'),
+            headers: {'User-Agent': 'Test'},
+            clientName:
+                clientStartIndex == 0 ? 'androidSdkless' : 'androidVr',
+            totalBytes: 500000,
+          );
+        },
+      );
+
+      final mockAudioPlayer = MockAudioPlayer();
+      YouTubeAudioSource? capturedSource;
+      mockAudioPlayer.onSetAudioSource = (source) async {
+        if (source is YouTubeAudioSource) capturedSource = source;
+        return const Duration(seconds: 180);
+      };
+
+      final onlineConn = FakeConnectivity([ConnectivityResult.wifi]);
+      final handler = SetelAudioHandler();
+
+      final player = AudioPlayerServiceImpl(
+        player: mockAudioPlayer,
+        youTubeService: trackingYt,
+        audioHandler: handler,
+        connectivity: onlineConn,
+      );
+
+      final sub = player.playerState.listen((_) {});
+      addTearDown(sub.cancel);
+
+      const song = Song(
+        videoId: 'vid_reresolve_same_client',
+        title: 'Re-resolve Song',
+        artist: 'Artist',
+        durationMs: 180000,
+        thumbnailUrl: '',
+      );
+
+      await player.playSong(song);
+      expect(capturedSource, isNotNull);
+
+      // Simulasi chunk 403 di tengah stream (URL kedaluwarsa) pada klien androidSdkless.
+      YouTubeAudioSource.lastChunkError = ChunkErrorInfo(
+        videoId: 'vid_reresolve_same_client',
+        statusCode: 403,
+        range: '100000-200000',
+        clientName: 'androidSdkless',
+      );
+      try {
+        final fresh = await capturedSource!.onReResolveUrl!();
+        // Re-resolve HARUS mulai dari klien yang sama (index 0), bukan rotasi ke 1,
+        // supaya itag/container tidak berubah di tengah stream.
+        expect(startIndices, [0, 0]);
+        expect(fresh.url.toString(), contains('playback_0'));
+      } finally {
+        YouTubeAudioSource.resetLastChunkError();
+      }
     });
 
     test(
