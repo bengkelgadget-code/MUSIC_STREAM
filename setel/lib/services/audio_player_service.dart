@@ -181,9 +181,77 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   DateTime? _pendingSeekStartedAt;
   static const Duration _pendingSeekMaxAge = Duration(seconds: 45);
   int _seekGeneration = 0;
+  int _loadGeneration = 0;
   DateTime? _lastRecoverySuccessTime;
   final Duration _seekTimeout;
   final DateTime Function() _clock;
+
+  bool _isStaleLoad(int gen) => gen != _loadGeneration;
+
+  bool _isLoadingInterrupted(Object error) =>
+      error.toString().toLowerCase().contains('loading interrupted');
+
+  bool _isOfflineResolutionError(Object error) {
+    if (error is SocketException || error is TimeoutException) return true;
+    if (error is AppException) {
+      final msg = error.message.toLowerCase();
+      if (msg.contains('gagal memuat stream audio')) return true;
+      if (error.cause is SocketException || error.cause is TimeoutException) {
+        return true;
+      }
+      final causeStr = (error.cause ?? '').toString().toLowerCase();
+      if (causeStr.contains('socketexception') ||
+          causeStr.contains('failed host lookup') ||
+          causeStr.contains('network is unreachable') ||
+          causeStr.contains('timeoutexception') ||
+          causeStr.contains('connection timed out')) {
+        return true;
+      }
+      if (error.clientErrors != null && error.clientErrors!.isNotEmpty) {
+        return true;
+      }
+    }
+    final errStr = error.toString().toLowerCase();
+    return errStr.contains('socketexception') ||
+        errStr.contains('failed host lookup') ||
+        errStr.contains('network is unreachable') ||
+        errStr.contains('timeoutexception');
+  }
+
+  Future<void> _evictBrokenCache(Song song, File cachedFile) async {
+    if (_cacheService != null) {
+      try {
+        await _cacheService.evictCached(song);
+      } catch (evictErr) {
+        debugPrint(
+            '[AudioPlayerService] Gagal evict cache ${song.videoId}: $evictErr');
+      }
+      return;
+    }
+    try {
+      if (cachedFile.existsSync()) {
+        await cachedFile.delete();
+      }
+    } catch (_) {}
+    try {
+      final metaFile = File('${cachedFile.parent.path}/${song.videoId}.meta');
+      if (metaFile.existsSync()) {
+        await metaFile.delete();
+      }
+    } catch (_) {}
+    try {
+      if (Hive.isBoxOpen(BOX_SONGS)) {
+        final songsBox = Hive.box<Song>(BOX_SONGS);
+        final existing = songsBox.get(song.videoId);
+        if (existing != null) {
+          await songsBox.put(
+            song.videoId,
+            existing.copyWith(clearCachedPath: true),
+          );
+        }
+      }
+    } catch (_) {}
+  }
 
   void _setPendingSeek(Duration target) {
     _pendingSeekTarget = target;
@@ -267,29 +335,56 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         '[AudioPlayerService] DIAGNOSIS videoId=$videoId stage=$stage client=$client itag=$itag seekSupported=$seekSupported http=$httpStatus');
   }
 
-  Future<AudioStreamResult> _loadRecoveryStreamWithOneRetry({
+  Future<AudioStreamResult?> _loadRecoveryStreamWithOneRetry({
     required Song song,
     required Duration position,
     required int initialClientStartIndex,
     required String logTag,
+    int? expectedLoadGen,
   }) async {
+    final loadGenAtEntry = expectedLoadGen ?? _loadGeneration;
     final sw0 = Stopwatch()..start();
     var stream = await _youTubeService.resolveStreamUrl(
       song.videoId,
       clientStartIndex: initialClientStartIndex,
     );
     sw0.stop();
+    if (_isStaleLoad(loadGenAtEntry)) {
+      debugPrint(
+          '[AudioPlayerService] LOAD-STALE ($logTag): menyerah setelah resolve awal (${song.videoId})');
+      return null;
+    }
     _logResolveOk(song.videoId, stream, sw0);
     _recordActiveStream(stream);
     var audioSource = _createAudioSource(song, stream);
 
     int attempt = 0;
     while (true) {
+      if (_isStaleLoad(loadGenAtEntry)) {
+        debugPrint(
+            '[AudioPlayerService] LOAD-STALE ($logTag): menyerah sebelum setAudioSource (${song.videoId})');
+        return null;
+      }
       try {
         await _player.setAudioSource(audioSource, initialPosition: position);
+        if (_isStaleLoad(loadGenAtEntry)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE ($logTag): menyerah setelah setAudioSource (${song.videoId})');
+          return null;
+        }
         await _player.play();
+        if (_isStaleLoad(loadGenAtEntry)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE ($logTag): menyerah setelah play (${song.videoId})');
+          return null;
+        }
         return stream;
       } catch (loadErr) {
+        if (_isStaleLoad(loadGenAtEntry)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE ($logTag): abaikan error load (${song.videoId}): $loadErr');
+          return null;
+        }
         attempt++;
         if (attempt >= 2) {
           debugPrint(
@@ -315,6 +410,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           );
         }
         swRetry.stop();
+        if (_isStaleLoad(loadGenAtEntry)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE ($logTag): menyerah setelah retry resolve (${song.videoId})');
+          return null;
+        }
         _logResolveOk(song.videoId, stream, swRetry);
         _recordActiveStream(stream);
         audioSource = _createAudioSource(song, stream);
@@ -525,17 +625,31 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           case AudioInterruptionType.unknown:
             if (_pausedByFocusInterruption && !_pausedByUser) {
               _pausedByFocusInterruption = false;
+              final genAtEntry = _loadGeneration;
+              final songAtEntry = _currentSong;
               debugPrint(
                   '[AudioPlayerService] FOCUS: end, resume attempt dari posisi: ${_player.position}');
               bool resumeVerified = false;
               try {
                 await _player.play();
                 await Future.delayed(const Duration(milliseconds: 300));
+                if (_isStaleLoad(genAtEntry) ||
+                    _currentSong?.videoId != songAtEntry?.videoId) {
+                  debugPrint(
+                      '[AudioPlayerService] FOCUS: dibatalkan karena lagu/load berubah');
+                  return;
+                }
                 if (_player.playing) {
                   resumeVerified = true;
                 }
               } catch (e) {
                 debugPrint('[AudioPlayerService] FOCUS: play() throw: $e');
+              }
+              if (_isStaleLoad(genAtEntry) ||
+                  _currentSong?.videoId != songAtEntry?.videoId) {
+                debugPrint(
+                    '[AudioPlayerService] FOCUS: dibatalkan karena lagu/load berubah');
+                return;
               }
               debugPrint(
                   '[AudioPlayerService] FOCUS: resume verified playing=$resumeVerified');
@@ -547,7 +661,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                   return;
                 }
                 final song = _currentSong;
-                if (song == null) return;
+                if (song == null ||
+                    _isStaleLoad(genAtEntry) ||
+                    song.videoId != songAtEntry?.videoId) {
+                  return;
+                }
                 final targetPos = _player.position;
                 _beginRecovery();
                 debugPrint(
@@ -557,12 +675,20 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                     _activeStreamClientName,
                     blockedBy403: _activeStreamClientName.isNotEmpty,
                   );
-                  await _loadRecoveryStreamWithOneRetry(
+                  final recovered = await _loadRecoveryStreamWithOneRetry(
                     song: song,
                     position: targetPos,
                     initialClientStartIndex: initialIdx,
                     logTag: 'FOCUS',
+                    expectedLoadGen: genAtEntry,
                   );
+                  if (recovered == null ||
+                      _isStaleLoad(genAtEntry) ||
+                      _currentSong?.videoId != songAtEntry?.videoId) {
+                    debugPrint(
+                        '[AudioPlayerService] FOCUS: recovery dibatalkan karena load baru dimulai (${song.videoId})');
+                    return;
+                  }
                   _hasActiveSource = true;
                   _lastKnownProcessingState = ProcessingState.ready;
                   if (targetPos > Duration.zero) {
@@ -575,9 +701,19 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                   debugPrint(
                       '[AudioPlayerService] FOCUS: recovery berhasil pada posisi $targetPos');
                 } catch (recoveryErr) {
+                  if (_isStaleLoad(genAtEntry) ||
+                      _currentSong?.videoId != songAtEntry?.videoId) {
+                    debugPrint(
+                        '[AudioPlayerService] FOCUS: abaikan error recovery karena load baru dimulai (${song.videoId}): $recoveryErr');
+                    return;
+                  }
                   debugPrint(
                       '[AudioPlayerService] FOCUS-RESUME-FAIL videoId: ${song.videoId} client=$_activeStreamClientName itag=$_activeStreamTag error: $recoveryErr');
                   await _stopPlayerPreservingPosition(fallbackPosition: targetPos);
+                  if (_isStaleLoad(genAtEntry) ||
+                      _currentSong?.videoId != songAtEntry?.videoId) {
+                    return;
+                  }
                   _playbackError =
                       'Pemutaran terhenti oleh notifikasi lain dan tidak bisa dilanjutkan otomatis. Tekan play untuk mencoba lagi.';
                   _emitState();
@@ -841,6 +977,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
   String? get playbackError => _playbackError;
 
   Future<void> _handlePlaybackError(Object error, [StackTrace? stackTrace]) async {
+    final genAtEntry = _loadGeneration;
     final song = _currentSong;
     final rawPos = _player.position > Duration.zero
         ? _player.position
@@ -880,12 +1017,20 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           _activeStreamClientName,
           blockedBy403: _activeStreamClientName.isNotEmpty,
         );
-        await _loadRecoveryStreamWithOneRetry(
+        final recovered = await _loadRecoveryStreamWithOneRetry(
           song: song,
           position: currentPos,
           initialClientStartIndex: initialIdx,
           logTag: 'Auto-resume',
+          expectedLoadGen: genAtEntry,
         );
+        if (recovered == null ||
+            _isStaleLoad(genAtEntry) ||
+            _currentSong?.videoId != song.videoId) {
+          debugPrint(
+              '[AudioPlayerService] Auto-resume dibatalkan karena load baru dimulai (${song.videoId})');
+          return;
+        }
         _hasActiveSource = true;
         _lastKnownProcessingState = ProcessingState.ready;
         if (currentPos > Duration.zero) {
@@ -899,6 +1044,12 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             '[AudioPlayerService] Auto-resume berhasil untuk videoId: ${song.videoId} pada posisi $currentPos');
         return;
       } catch (recoveryErr) {
+        if (_isStaleLoad(genAtEntry) ||
+            _currentSong?.videoId != song.videoId) {
+          debugPrint(
+              '[AudioPlayerService] Auto-resume gagal tetapi load baru sudah dimulai, abaikan (${song.videoId}): $recoveryErr');
+          return;
+        }
         debugPrint(
             '[AudioPlayerService] Auto-resume gagal untuk videoId: ${song.videoId} client=$_activeStreamClientName itag=$_activeStreamTag: $recoveryErr');
       } finally {
@@ -906,8 +1057,17 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       }
     }
 
+    if (_isStaleLoad(genAtEntry) || _currentSong?.videoId != song.videoId) {
+      debugPrint(
+          '[AudioPlayerService] _handlePlaybackError dibatalkan karena load baru dimulai (${song.videoId})');
+      return;
+    }
+
     // Bila resume gagal (atau _recoveryAttempts sudah 1), samakan dengan alur gagal di catch _playTrackAtCurrentIndex:
     await _stopPlayerPreservingPosition(fallbackPosition: currentPos);
+    if (_isStaleLoad(genAtEntry) || _currentSong?.videoId != song.videoId) {
+      return;
+    }
 
     _audioHandler.updatePlaybackState(
       isPlaying: false,
@@ -949,6 +1109,9 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       debugPrint(
           '[AudioPlayerService] Auto-skip ke lagu berikutnya dari _handlePlaybackError...');
       await Future.delayed(const Duration(milliseconds: 300));
+      if (_isStaleLoad(genAtEntry) || _currentSong?.videoId != song.videoId) {
+        return;
+      }
       await next(fromAutoSkip: true);
     }
   }
@@ -1139,6 +1302,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
 
   Future<void> _playTrackAtCurrentIndex() async {
     if (_currentIndex < 0 || _currentIndex >= _queue.length) return;
+    final myLoadGen = ++_loadGeneration;
     final song = _queue[_currentIndex];
     _currentSong = song;
     _playbackError = null;
@@ -1199,43 +1363,85 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       _currentlyCachingSong = null;
     }
 
-    // 2. Alur: resolveStreamUrl(videoId) → cek cache → just_audio.setUrl → play → recordPlay
+    // 2. Alur: cek cache (fallback ke streaming bila rusak) → resolveStreamUrl → just_audio → play → recordPlay
     AudioStreamResult? activeStream;
     ChunkErrorInfo? latestChunkErr;
+    bool offlineHint = false;
     try {
       File? cachedFile;
       if (_cacheService != null) {
         cachedFile = await _cacheService.getCached(song);
+        if (_isStaleLoad(myLoadGen)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah getCached (${song.videoId})');
+          return;
+        }
       } else if (song.cachedPath != null) {
         final f = File(song.cachedPath!);
         if (f.existsSync() && f.lengthSync() > 0) cachedFile = f;
       }
 
+      bool playedFromCache = false;
       if (cachedFile != null) {
-        debugPrint('Memutar dari cache lokal offline: ${cachedFile.path}');
-        _activeStreamIsOpus = false;
-        _activeStreamTotalBytes = cachedFile.lengthSync();
-        _activeStreamClientName = 'cache';
-        _activeStreamTag = 0;
-        _activeStreamSeekSupported = true;
-        await _player.setFilePath(cachedFile.path, initialPosition: initPos);
-        await _player.play();
-      } else {
-        // Cek konektivitas terlebih dahulu (Fail-fast bila offline)
-        bool isOffline = false;
+        try {
+          debugPrint('Memutar dari cache lokal offline: ${cachedFile.path}');
+          _activeStreamIsOpus = false;
+          _activeStreamTotalBytes = cachedFile.lengthSync();
+          _activeStreamClientName = 'cache';
+          _activeStreamTag = 0;
+          _activeStreamSeekSupported = true;
+          await _player.setFilePath(cachedFile.path, initialPosition: initPos);
+          if (_isStaleLoad(myLoadGen)) {
+            debugPrint(
+                '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah setFilePath (${song.videoId})');
+            return;
+          }
+          await _player.play();
+          if (_isStaleLoad(myLoadGen)) {
+            debugPrint(
+                '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah cache play (${song.videoId})');
+            return;
+          }
+          playedFromCache = true;
+        } catch (cacheErr) {
+          if (_isStaleLoad(myLoadGen)) {
+            debugPrint(
+                '[AudioPlayerService] LOAD-STALE gen=$myLoadGen di catch cache (${song.videoId}): $cacheErr');
+            return;
+          }
+          if (_isLoadingInterrupted(cacheErr)) {
+            debugPrint(
+                '[AudioPlayerService] LOAD-INTERRUPTED saat memutar cache (${song.videoId}), abaikan diam-diam: $cacheErr');
+            return;
+          }
+          debugPrint(
+              '[AudioPlayerService] Cache rusak/gagal diputar untuk ${song.videoId} ($cacheErr), membuang cache dan fallback ke streaming...');
+          await _evictBrokenCache(song, cachedFile);
+          if (_isStaleLoad(myLoadGen)) {
+            debugPrint(
+                '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah evict cache (${song.videoId})');
+            return;
+          }
+        }
+      }
+
+      if (!playedFromCache) {
+        // Cek konektivitas hanya sebagai petunjuk (jangan fail-fast karena laporan none sesaat bisa palsu)
         try {
           final connectivityResult = await _connectivity.checkConnectivity();
-          isOffline = connectivityResult.isNotEmpty &&
+          offlineHint = connectivityResult.isNotEmpty &&
               connectivityResult.every((r) => r == ConnectivityResult.none);
         } catch (connErr) {
           debugPrint('[AudioPlayerService] checkConnectivity skipped: $connErr');
         }
-        if (isOffline) {
-          debugPrint('[AudioPlayerService] Offline terdeteksi sebelum resolve stream.');
-          throw AppException(
-            'Tidak ada koneksi internet. Periksa WiFi/data seluler, lalu coba lagi.',
-            const SocketException('Tidak ada koneksi internet (ConnectivityResult.none)'),
-          );
+        if (_isStaleLoad(myLoadGen)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah checkConnectivity (${song.videoId})');
+          return;
+        }
+        if (offlineHint) {
+          debugPrint(
+              '[AudioPlayerService] Connectivity melaporkan none (offlineHint=true), tetap mencoba resolve stream untuk ${song.videoId}...');
         }
 
         debugPrint(
@@ -1244,6 +1450,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         final resolveSw = Stopwatch()..start();
         var stream = await _youTubeService.resolveStreamUrl(song.videoId);
         resolveSw.stop();
+        if (_isStaleLoad(myLoadGen)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah resolveStreamUrl (${song.videoId})');
+          return;
+        }
         _logResolveOk(song.videoId, stream, resolveSw);
         activeStream = stream;
         _recordActiveStream(stream);
@@ -1254,11 +1465,36 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         while (true) {
           try {
             await _player.setAudioSource(audioSource, initialPosition: initPos);
+            if (_isStaleLoad(myLoadGen)) {
+              debugPrint(
+                  '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah setAudioSource (${song.videoId})');
+              return;
+            }
             await _player.play();
+            if (_isStaleLoad(myLoadGen)) {
+              debugPrint(
+                  '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah play (${song.videoId})');
+              return;
+            }
             break;
           } catch (loadErr) {
+            if (_isStaleLoad(myLoadGen)) {
+              debugPrint(
+                  '[AudioPlayerService] LOAD-STALE gen=$myLoadGen di catch load loop (${song.videoId}): $loadErr');
+              return;
+            }
             loadAttempt++;
             latestChunkErr = YouTubeAudioSource.lastChunkError ?? latestChunkErr;
+            if (_isLoadingInterrupted(loadErr)) {
+              if (loadAttempt >= 2) {
+                debugPrint(
+                    '[AudioPlayerService] LOAD-INTERRUPTED tetap terjadi pada attempt $loadAttempt (${song.videoId}), menyerah diam-diam.');
+                return;
+              }
+              debugPrint(
+                  '[AudioPlayerService] LOAD-INTERRUPTED pada attempt $loadAttempt (${song.videoId}), mencoba ulang 1x diam-diam...');
+              continue;
+            }
             if (loadAttempt >= 2) {
               debugPrint(
                   '[AudioPlayerService] setAudioSource/play gagal setelah attempt $loadAttempt (client=${stream.clientName}, itag=${stream.tag}): $loadErr');
@@ -1278,12 +1514,27 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                     clientStartIndex: nextClientIdx,
                   );
                   retrySw.stop();
+                  if (_isStaleLoad(myLoadGen)) {
+                    debugPrint(
+                        '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah resolveNonOpusStream (${song.videoId})');
+                    return;
+                  }
                   _logResolveOk(song.videoId, stream, retrySw);
                   activeStream = stream;
                   _recordActiveStream(stream);
                   audioSource = _createAudioSource(song, stream);
                   continue;
                 } catch (fallbackErr) {
+                  if (_isStaleLoad(myLoadGen)) {
+                    debugPrint(
+                        '[AudioPlayerService] LOAD-STALE gen=$myLoadGen di catch fallback Non-Opus (${song.videoId}): $fallbackErr');
+                    return;
+                  }
+                  if (_isLoadingInterrupted(fallbackErr)) {
+                    debugPrint(
+                        '[AudioPlayerService] LOAD-INTERRUPTED di fallback Non-Opus (${song.videoId}), menyerah diam-diam.');
+                    return;
+                  }
                   debugPrint(
                       '[AudioPlayerService] Fallback Non-Opus gagal (client=${stream.clientName}, itag=${stream.tag}): $fallbackErr');
                   rethrow;
@@ -1297,12 +1548,27 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
                     clientStartIndex: nextClientIdx,
                   );
                   retrySw.stop();
+                  if (_isStaleLoad(myLoadGen)) {
+                    debugPrint(
+                        '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah retry resolveStreamUrl (${song.videoId})');
+                    return;
+                  }
                   _logResolveOk(song.videoId, stream, retrySw);
                   activeStream = stream;
                   _recordActiveStream(stream);
                   audioSource = _createAudioSource(song, stream);
                   continue;
                 } catch (retryErr) {
+                  if (_isStaleLoad(myLoadGen)) {
+                    debugPrint(
+                        '[AudioPlayerService] LOAD-STALE gen=$myLoadGen di catch retry resolve (${song.videoId}): $retryErr');
+                    return;
+                  }
+                  if (_isLoadingInterrupted(retryErr)) {
+                    debugPrint(
+                        '[AudioPlayerService] LOAD-INTERRUPTED di retry resolve (${song.videoId}), menyerah diam-diam.');
+                    return;
+                  }
                   debugPrint(
                       '[AudioPlayerService] Retry stream gagal (client=${stream.clientName}, itag=${stream.tag}): $retryErr');
                   rethrow;
@@ -1312,6 +1578,12 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
               rethrow;
             }
           }
+        }
+
+        if (_isStaleLoad(myLoadGen)) {
+          debugPrint(
+              '[AudioPlayerService] LOAD-STALE gen=$myLoadGen sebelum auto-cache/bookkeeping (${song.videoId})');
+          return;
         }
 
         // Cek pengaturan auto_cache_enabled (default: false untuk menghemat kuota)
@@ -1358,6 +1630,12 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             'Berhasil memuat stream videoId: ${song.videoId} menggunakan klien: ${stream.clientName}');
       }
 
+      if (_isStaleLoad(myLoadGen)) {
+        debugPrint(
+            '[AudioPlayerService] LOAD-STALE gen=$myLoadGen sebelum _recordPlay (${song.videoId})');
+        return;
+      }
+
       _hasSuccessfulPlayThisSession = true;
       _hasActiveSource = true;
       _lastKnownProcessingState = ProcessingState.ready;
@@ -1365,12 +1643,27 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       _playbackError = null;
       await _recordPlay(song);
     } catch (e, stackTrace) {
+      if (_isStaleLoad(myLoadGen)) {
+        debugPrint(
+            '[AudioPlayerService] LOAD-STALE gen=$myLoadGen di outer catch (${song.videoId}), abaikan error: $e');
+        return;
+      }
+      if (_isLoadingInterrupted(e)) {
+        debugPrint(
+            '[AudioPlayerService] LOAD-INTERRUPTED di outer catch (${song.videoId}), abaikan diam-diam: $e');
+        return;
+      }
       debugPrint(
           '[AudioPlayerService] Error lengkap saat memutar videoId: ${song.videoId}, judul: "${song.title}": $e\n$stackTrace');
 
       // CLEANUP SAAT GAGAL TOTAL:
       // 1. Reset just_audio dari state loading/error yang nyangkut
       await _stopPlayerPreservingPosition();
+      if (_isStaleLoad(myLoadGen)) {
+        debugPrint(
+            '[AudioPlayerService] LOAD-STALE gen=$myLoadGen setelah stop cleanup (${song.videoId})');
+        return;
+      }
 
       // 2. Turunkan notifikasi foreground & update playback state ke idle
       _audioHandler.updatePlaybackState(
@@ -1399,12 +1692,14 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       );
 
       // 4. Klasifikasi error berdasarkan tipe
-      final classifiedError = classifyPlaybackError(
-        e,
-        songTitle: song.title,
-        lastChunkError: effectiveChunkErr,
-        hasSuccessfulPlayThisSession: _hasSuccessfulPlayThisSession,
-      );
+      final classifiedError = (offlineHint && _isOfflineResolutionError(e))
+          ? 'Tidak ada koneksi internet. Periksa WiFi/data seluler, lalu coba lagi.'
+          : classifyPlaybackError(
+              e,
+              songTitle: song.title,
+              lastChunkError: effectiveChunkErr,
+              hasSuccessfulPlayThisSession: _hasSuccessfulPlayThisSession,
+            );
       _playbackError = classifiedError;
       _consecutiveFailures++;
       _emitState();
@@ -1428,6 +1723,9 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         debugPrint(
             '[AudioPlayerService] Auto-skip ke lagu berikutnya di antrean...');
         await Future.delayed(const Duration(milliseconds: 300));
+        if (_isStaleLoad(myLoadGen)) {
+          return;
+        }
         await next(fromAutoSkip: true);
       } else {
         throw AppException(classifiedError, e);
@@ -1661,23 +1959,41 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
     }
   }
 
-  Future<void> _loadRecoveredSeekStream(
+  Future<bool> _loadRecoveredSeekStream(
     Song song,
     AudioStreamResult stream,
     Duration position,
-    int attempt,
-  ) async {
+    int attempt, {
+    int? expectedLoadGen,
+  }) async {
+    final loadGenAtEntry = expectedLoadGen ?? _loadGeneration;
+    if (_isStaleLoad(loadGenAtEntry)) {
+      debugPrint(
+          '[AudioPlayerService] LOAD-STALE (SEEK-RECOVERY): menyerah sebelum setAudioSource (${song.videoId})');
+      return false;
+    }
     _recordActiveStream(stream);
     final audioSource = _createAudioSource(song, stream);
     _pausedByUser = false;
     _completedTrackPendingReplay = false;
     await _player.setAudioSource(audioSource, initialPosition: position);
+    if (_isStaleLoad(loadGenAtEntry)) {
+      debugPrint(
+          '[AudioPlayerService] LOAD-STALE (SEEK-RECOVERY): menyerah setelah setAudioSource (${song.videoId})');
+      return false;
+    }
     await _player.play();
+    if (_isStaleLoad(loadGenAtEntry)) {
+      debugPrint(
+          '[AudioPlayerService] LOAD-STALE (SEEK-RECOVERY): menyerah setelah play (${song.videoId})');
+      return false;
+    }
     _hasActiveSource = true;
     _lastKnownProcessingState = ProcessingState.ready;
     debugPrint(
         '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt client=${stream.clientName} itag=${stream.tag} result=ok');
     _onSeekSucceeded(position);
+    return true;
   }
 
   @override
@@ -1695,6 +2011,9 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         '[AudioPlayerService] SEEK from=$posFrom to=$position duration=$dur videoId=${song?.videoId}');
 
     final mySeekGen = ++_seekGeneration;
+    final loadGenAtEntry = _loadGeneration;
+    bool isSeekObsolete() =>
+        _seekGeneration != mySeekGen || _isStaleLoad(loadGenAtEntry);
     _setPendingSeek(position);
     try {
       if (song != null && _lastKnownProcessingState == ProcessingState.loading) {
@@ -1704,7 +2023,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
               .timeout(const Duration(seconds: 8));
         } catch (_) {}
       }
-      if (_seekGeneration != mySeekGen) return;
+      if (isSeekObsolete()) return;
 
       if (song != null &&
           (!_hasActiveSource ||
@@ -1716,18 +2035,18 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
       }
 
       await _seekWithGuard(position);
-      if (_seekGeneration != mySeekGen) {
+      if (isSeekObsolete()) {
         debugPrint(
-            '[AudioPlayerService] SEEK-SUPERSEDED target=$position oleh seek lebih baru');
+            '[AudioPlayerService] SEEK-SUPERSEDED target=$position oleh seek/load lebih baru');
         return;
       }
       debugPrint('[AudioPlayerService] SEEK-OK position=$position');
       _onSeekSucceeded(position);
       return;
     } catch (e) {
-      if (_seekGeneration != mySeekGen) {
+      if (isSeekObsolete()) {
         debugPrint(
-            '[AudioPlayerService] SEEK-FAIL diabaikan karena sudah digantikan seek lebih baru ($e)');
+            '[AudioPlayerService] SEEK-FAIL diabaikan karena sudah digantikan seek/load lebih baru ($e)');
         return;
       }
       debugPrint('[AudioPlayerService] SEEK-FAIL stage=player-seek error=$e');
@@ -1753,6 +2072,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           if (await _trySeekDirect(clampPos, logTag: 'clamp')) {
             return;
           }
+          if (isSeekObsolete()) return;
           debugPrint(
               '[AudioPlayerService] SEEK-BEYOND-EOF clamp ke $clampPos gagal. Memperlakukan sebagai akhir lagu.');
           clearPlaybackError();
@@ -1768,6 +2088,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         if (await _trySeekDirect(targetEarlier, logTag: 'beyond-eof-earlier')) {
           return;
         }
+        if (isSeekObsolete()) return;
       }
 
       // 1C Guard: tunggu recovery lain selesai penuh (hingga 20s) sebelum memulai recovery seek baru
@@ -1785,6 +2106,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             await Future.delayed(const Duration(milliseconds: 100));
           }
         }
+        if (isSeekObsolete()) return;
         if (_player.playing && _playbackError == null) {
           final effectivePos = _player.position > Duration.zero
               ? _player.position
@@ -1801,9 +2123,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           if (await _trySeekDirect(position, logTag: 'post-recovery-wait')) {
             return;
           }
+          if (isSeekObsolete()) return;
         }
       }
 
+      if (isSeekObsolete()) return;
       if (song == null) {
         throw AppException('Gagal mempercepat lagu: $e', e);
       }
@@ -1818,9 +2142,11 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           _activeStreamClientName,
           blockedBy403: initialSeekChunkErr?.statusCode == 403,
         );
+        if (isSeekObsolete()) return;
         try {
           await _player.stop();
         } catch (_) {}
+        if (isSeekObsolete()) return;
         try {
           final sw1 = Stopwatch()..start();
           stream = await _youTubeService.resolveStreamUrl(
@@ -1828,12 +2154,18 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
             clientStartIndex: firstStartIdx,
           );
           sw1.stop();
+          if (isSeekObsolete()) return;
           _logResolveOk(song.videoId, stream, sw1);
-          if (_seekGeneration != mySeekGen) return;
-          await _loadRecoveredSeekStream(song, stream, position, attempt);
+          await _loadRecoveredSeekStream(
+            song,
+            stream,
+            position,
+            attempt,
+            expectedLoadGen: loadGenAtEntry,
+          );
           return;
         } catch (recoverAttempt1Err) {
-          if (_seekGeneration != mySeekGen) return;
+          if (isSeekObsolete()) return;
           final failedClient = stream?.clientName ?? _activeStreamClientName;
           final failedTag = stream?.tag ?? _activeStreamTag;
           debugPrint(
@@ -1842,6 +2174,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
           try {
             await _player.stop();
           } catch (_) {}
+          if (isSeekObsolete()) return;
           try {
             final wasOpus = stream?.isOpus ?? _activeStreamIsOpus;
             final nextIdx =
@@ -1863,17 +2196,24 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
               );
             }
             sw2.stop();
+            if (isSeekObsolete()) return;
             _logResolveOk(song.videoId, fallbackStream, sw2);
-            if (_seekGeneration != mySeekGen) return;
             await _loadRecoveredSeekStream(
-                song, fallbackStream, position, attempt);
+              song,
+              fallbackStream,
+              position,
+              attempt,
+              expectedLoadGen: loadGenAtEntry,
+            );
             return;
           } catch (recoverAttempt2Err) {
+            if (isSeekObsolete()) return;
             final errClient = fallbackStream?.clientName ?? failedClient;
             final errTag = fallbackStream?.tag ?? failedTag;
             debugPrint(
                 '[AudioPlayerService] SEEK-RECOVERY attempt=$attempt client=$errClient itag=$errTag result=fail error=$recoverAttempt2Err');
             await _stopPlayerPreservingPosition(fallbackPosition: position);
+            if (isSeekObsolete()) return;
             _audioHandler.updatePlaybackState(
               isPlaying: false,
               position: Duration.zero,
@@ -1896,7 +2236,7 @@ class AudioPlayerServiceImpl implements AudioPlayerService {
         _endRecovery();
       }
     } finally {
-      if (_seekGeneration == mySeekGen) {
+      if (_seekGeneration == mySeekGen && !_isStaleLoad(loadGenAtEntry)) {
         _clearPendingSeek();
       }
     }

@@ -32,6 +32,9 @@ abstract class CacheService {
   Future<int> cacheSizeBytes();
   Future<void> clearCache();
 
+  /// Hapus file cache lokal (.m4a/.meta/cachedPath) dan kosongkan cachedPath di Hive.
+  Future<void> evictCached(Song song);
+
   /// Batalkan proses unduh/cache yang sedang berlangsung untuk lagu tertentu dan bersihkan file .tmp.
   Future<void> cancelCache(Song song);
 }
@@ -93,21 +96,11 @@ class CacheServiceImpl implements CacheService {
             if ((actualBytes - expectedBytes).abs() > 1024) {
               debugPrint(
                   'CacheService: File cache corrupt/parsial untuk ${song.videoId} (panjang: $actualBytes, diharapkan: $expectedBytes). Menghapus cache...');
-              try {
-                await candidate.delete();
-              } catch (_) {}
-              try {
-                await metaFile.delete();
-              } catch (_) {}
-
-              final songsBox = Hive.box<Song>(BOX_SONGS);
-              final existingSong = songsBox.get(song.videoId);
-              if (existingSong != null) {
-                await songsBox.put(
-                  song.videoId,
-                  existingSong.copyWith(clearCachedPath: true),
-                );
-              }
+              await _deleteCacheEntry(
+                song,
+                candidate: candidate,
+                metaFile: metaFile,
+              );
               return null;
             }
           }
@@ -133,6 +126,52 @@ class CacheServiceImpl implements CacheService {
     }
 
     return null;
+  }
+
+  Future<void> _deleteCacheEntry(
+    Song song, {
+    File? candidate,
+    File? metaFile,
+  }) async {
+    final filesToDelete = <File>{};
+    if (candidate != null) filesToDelete.add(candidate);
+    if (song.cachedPath != null) filesToDelete.add(File(song.cachedPath!));
+    try {
+      final cacheDir = await _getCacheDir();
+      filesToDelete.add(File('${cacheDir.path}/${song.videoId}.m4a'));
+      final effectiveMeta =
+          metaFile ?? File('${cacheDir.path}/${song.videoId}.meta');
+      if (effectiveMeta.existsSync()) {
+        try {
+          await effectiveMeta.delete();
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    for (final file in filesToDelete) {
+      if (file.existsSync()) {
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
+    }
+
+    if (Hive.isBoxOpen(BOX_SONGS)) {
+      final songsBox = Hive.box<Song>(BOX_SONGS);
+      final existingSong = songsBox.get(song.videoId);
+      if (existingSong != null) {
+        await songsBox.put(
+          song.videoId,
+          existingSong.copyWith(clearCachedPath: true),
+        );
+      }
+    }
+  }
+
+  @override
+  Future<void> evictCached(Song song) async {
+    debugPrint('CacheService: Membuang cache untuk ${song.videoId}...');
+    await _deleteCacheEntry(song);
   }
 
   @override

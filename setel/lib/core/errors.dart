@@ -67,6 +67,11 @@ String classifyPlaybackError(
       ? songTitle.trim()
       : 'Lagu ini';
 
+  // Loading interrupted (jaring pengaman terakhir bila lolos dari guard generasi)
+  if (allErrorsCombined.contains('loading interrupted')) {
+    return 'Pemuatan dibatalkan, coba putar lagi.';
+  }
+
   // a. TIDAK ADA INTERNET
   if (root is SocketException ||
       root is TimeoutException ||

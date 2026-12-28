@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart' hide PlayerState;
@@ -85,6 +86,7 @@ class TrackingYouTubeService implements YouTubeService {
 
 class MockAudioPlayer extends AudioPlayer {
   int setAudioSourceCallCount = 0;
+  int setFilePathCallCount = 0;
   int playCallCount = 0;
   int pauseCallCount = 0;
   int stopCallCount = 0;
@@ -92,6 +94,7 @@ class MockAudioPlayer extends AudioPlayer {
   Duration? _mockDuration;
   final _mockProcessingStateController = StreamController<ProcessingState>.broadcast();
   Future<Duration?> Function(AudioSource source)? onSetAudioSource;
+  Future<Duration?> Function(String filePath)? onSetFilePath;
 
   @override
   Duration get position => _mockPosition;
@@ -125,6 +128,20 @@ class MockAudioPlayer extends AudioPlayer {
     setAudioSourceCallCount++;
     if (onSetAudioSource != null) {
       return onSetAudioSource!(source);
+    }
+    return Duration.zero;
+  }
+
+  @override
+  Future<Duration?> setFilePath(
+    String filePath, {
+    Duration? initialPosition,
+    bool preload = true,
+    dynamic tag,
+  }) async {
+    setFilePathCallCount++;
+    if (onSetFilePath != null) {
+      return onSetFilePath!(filePath);
     }
     return Duration.zero;
   }
@@ -324,8 +341,8 @@ void main() {
     });
   });
 
-  group('Poin 1 & 3: Resolve Efisien (1x Panggil) & Fail-Fast Offline', () {
-    test('SEBELUM resolve: Fail-fast saat offline tanpa memanggil resolveStreamUrl sama sekali', () async {
+  group('Poin 1 & 3: Resolve Efisien (1x Panggil) & Offline Hint (v1.3.21 §2E)', () {
+    test('Connectivity none tetap mencoba resolve 1x; bila gagal resolve, tampilkan pesan offline', () async {
       final trackingYt = TrackingYouTubeService();
       final offlineConn = FakeConnectivity([ConnectivityResult.none]);
       final handler = SetelAudioHandler();
@@ -335,6 +352,10 @@ void main() {
         audioHandler: handler,
         connectivity: offlineConn,
       );
+
+      PlayerState? lastState;
+      final sub = player.playerState.listen((s) => lastState = s);
+      addTearDown(sub.cancel);
 
       const song = Song(
         videoId: 'vid_offline_1',
@@ -347,14 +368,14 @@ void main() {
       try {
         await player.playSong(song);
       } catch (_) {}
+      await pumpEventQueue();
 
-      // resolveStreamUrl TIDAK PERNAH dipanggil karena fail-fast langsung di awal
-      expect(trackingYt.resolveCallCount, 0);
+      // v1.3.21 §2E: offlineHint tidak lagi fail-fast sebelum resolve; tetap coba 1x
+      expect(trackingYt.resolveCallCount, 1);
 
-      // State harus langsung memancarkan error kategori (a)
-      final state = await player.playerState.first;
+      // Karena offlineHint true dan resolve gagal (AppException), pesan tetap kategori offline
       expect(
-        state.playbackError,
+        lastState?.playbackError,
         'Tidak ada koneksi internet. Periksa WiFi/data seluler, lalu coba lagi.',
       );
     });
@@ -927,6 +948,280 @@ void main() {
       // Pause normal karena lagu memang habis
       expect(mockAudioPlayer.pauseCallCount, greaterThanOrEqualTo(1));
       expect(lastState?.playbackError, isNull);
+    });
+  });
+
+  group('v1.3.21 Load Generation Guard, Cache Fallback & Offline Hint', () {
+    const songA = Song(
+      videoId: 'v21_song_a',
+      title: 'Song A',
+      artist: 'Artist A',
+      durationMs: 180000,
+      thumbnailUrl: '',
+    );
+    const songB = Song(
+      videoId: 'v21_song_b',
+      title: 'Song B',
+      artist: 'Artist B',
+      durationMs: 200000,
+      thumbnailUrl: '',
+    );
+
+    test('1. Load tumpang-tindih: lagu terakhir (B) menang tanpa error dan tanpa stop dari A', () async {
+      final resolveAGate = Completer<AudioStreamResult>();
+      final trackingYt = TrackingYouTubeService(
+        onResolve: (videoId, clientStartIndex) async {
+          if (videoId == songA.videoId) {
+            return resolveAGate.future;
+          }
+          return AudioStreamResult(
+            url: Uri.parse('https://example.com/song_b.m4a'),
+            headers: {'User-Agent': 'test'},
+            clientName: 'androidSdkless',
+            tag: 140,
+            totalBytes: 1024000,
+          );
+        },
+      );
+      final mockAudioPlayer = MockAudioPlayer();
+      final player = AudioPlayerServiceImpl(
+        player: mockAudioPlayer,
+        audioHandler: SetelAudioHandler(),
+        youTubeService: trackingYt,
+        connectivity: FakeConnectivity([ConnectivityResult.wifi]),
+      );
+
+      PlayerState? lastState;
+      final sub = player.playerState.listen((s) => lastState = s);
+      addTearDown(sub.cancel);
+
+      final loadAFuture = player.playSong(songA);
+      await pumpEventQueue();
+
+      await player.playSong(songB);
+      await pumpEventQueue();
+      expect(lastState?.currentSong?.videoId, songB.videoId);
+      expect(lastState?.playbackError, isNull);
+
+      // Lepaskan resolve A setelah B selesai dimuat
+      resolveAGate.complete(
+        AudioStreamResult(
+          url: Uri.parse('https://example.com/song_a.m4a'),
+          headers: {'User-Agent': 'test'},
+          clientName: 'androidSdkless',
+          tag: 140,
+          totalBytes: 1024000,
+        ),
+      );
+      await loadAFuture;
+      await pumpEventQueue();
+
+      expect(lastState?.currentSong?.videoId, songB.videoId);
+      expect(lastState?.queue.map((s) => s.videoId).toList(), [songB.videoId]);
+      expect(lastState?.playbackError, isNull);
+      expect(player.playbackError, isNull);
+      expect(mockAudioPlayer.stopCallCount, 0);
+      expect(mockAudioPlayer.setAudioSourceCallCount, 1);
+    });
+
+    test('2. Kegagalan source-error run kedaluwarsa (A) setelah B dimulai tidak menghentikan B', () async {
+      final setSourceAGate = Completer<Duration?>();
+      final trackingYt = TrackingYouTubeService(
+        onResolve: (videoId, clientStartIndex) async => AudioStreamResult(
+          url: Uri.parse('https://example.com/$videoId.m4a'),
+          headers: {'User-Agent': 'test'},
+          clientName: 'androidSdkless',
+          tag: 140,
+          totalBytes: 1024000,
+        ),
+      );
+      final mockAudioPlayer = MockAudioPlayer();
+      int sourceCalls = 0;
+      mockAudioPlayer.onSetAudioSource = (source) async {
+        sourceCalls++;
+        if (sourceCalls == 1) {
+          return setSourceAGate.future;
+        }
+        return const Duration(seconds: 200);
+      };
+
+      final player = AudioPlayerServiceImpl(
+        player: mockAudioPlayer,
+        audioHandler: SetelAudioHandler(),
+        youTubeService: trackingYt,
+        connectivity: FakeConnectivity([ConnectivityResult.wifi]),
+      );
+
+      PlayerState? lastState;
+      final sub = player.playerState.listen((s) => lastState = s);
+      addTearDown(sub.cancel);
+
+      final loadAFuture = player.playSong(songA);
+      await pumpEventQueue();
+
+      await player.playSong(songB);
+      await pumpEventQueue();
+      expect(lastState?.currentSong?.videoId, songB.videoId);
+
+      // Run A gagal source-error SETELAH B dimulai dan berhasil
+      setSourceAGate.completeError(
+        PlatformException(code: '0', message: 'Source error stale A'),
+      );
+      await loadAFuture;
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 350));
+
+      expect(lastState?.currentSong?.videoId, songB.videoId);
+      expect(lastState?.queue.map((s) => s.videoId).toList(), [songB.videoId]);
+      expect(lastState?.playbackError, isNull);
+      expect(player.playbackError, isNull);
+      expect(mockAudioPlayer.stopCallCount, 0);
+    });
+
+    test('3. Fallback cache: setFilePath melempar -> file cache dihapus dan lagu diputar via streaming tanpa error', () async {
+      final tempDir = await Directory.systemTemp.createTemp('setel_cache_fb_');
+      addTearDown(() async {
+        if (tempDir.existsSync()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+      final cacheFile = File('${tempDir.path}/v21_cached.m4a');
+      await cacheFile.writeAsBytes(List<int>.filled(256, 42));
+      final metaFile = File('${tempDir.path}/v21_cached.meta');
+      await metaFile.writeAsString('256');
+      expect(cacheFile.existsSync(), isTrue);
+
+      final cachedSong = Song(
+        videoId: 'v21_cached',
+        title: 'Cached Corrupt Song',
+        artist: 'Artist',
+        durationMs: 180000,
+        thumbnailUrl: '',
+        cachedPath: cacheFile.path,
+      );
+
+      final trackingYt = TrackingYouTubeService(
+        onResolve: (videoId, clientStartIndex) async => AudioStreamResult(
+          url: Uri.parse('https://example.com/stream_fallback.m4a'),
+          headers: {'User-Agent': 'test'},
+          clientName: 'androidSdkless',
+          tag: 140,
+          totalBytes: 1024000,
+        ),
+      );
+      final mockAudioPlayer = MockAudioPlayer();
+      mockAudioPlayer.onSetFilePath = (path) async {
+        throw Exception('Corrupt cache file');
+      };
+
+      final player = AudioPlayerServiceImpl(
+        player: mockAudioPlayer,
+        audioHandler: SetelAudioHandler(),
+        youTubeService: trackingYt,
+        connectivity: FakeConnectivity([ConnectivityResult.wifi]),
+      );
+
+      PlayerState? lastState;
+      final sub = player.playerState.listen((s) => lastState = s);
+      addTearDown(sub.cancel);
+
+      await player.playSong(cachedSong);
+      await pumpEventQueue();
+
+      expect(mockAudioPlayer.setFilePathCallCount, 1);
+      expect(trackingYt.resolveCallCount, 1);
+      expect(mockAudioPlayer.setAudioSourceCallCount, 1);
+      expect(mockAudioPlayer.playCallCount, 1);
+      expect(cacheFile.existsSync(), isFalse);
+      expect(metaFile.existsSync(), isFalse);
+      expect(lastState?.playbackError, isNull);
+      expect(player.playbackError, isNull);
+    });
+
+    test('4. Koneksi none palsu tidak memblokir bila resolve berhasil', () async {
+      final trackingYt = TrackingYouTubeService(
+        onResolve: (videoId, clientStartIndex) async => AudioStreamResult(
+          url: Uri.parse('https://example.com/online_despite_none.m4a'),
+          headers: {'User-Agent': 'test'},
+          clientName: 'androidSdkless',
+          tag: 140,
+          totalBytes: 1024000,
+        ),
+      );
+      final mockAudioPlayer = MockAudioPlayer();
+      final player = AudioPlayerServiceImpl(
+        player: mockAudioPlayer,
+        audioHandler: SetelAudioHandler(),
+        youTubeService: trackingYt,
+        connectivity: FakeConnectivity([ConnectivityResult.none]),
+      );
+
+      PlayerState? lastState;
+      final sub = player.playerState.listen((s) => lastState = s);
+      addTearDown(sub.cancel);
+
+      await player.playSong(songA);
+      await pumpEventQueue();
+
+      expect(trackingYt.resolveCallCount, 1);
+      expect(mockAudioPlayer.setAudioSourceCallCount, 1);
+      expect(mockAudioPlayer.playCallCount, 1);
+      expect(lastState?.playbackError, isNull);
+      expect(player.playbackError, isNull);
+    });
+
+    test('5. Loading interrupted pada generasi terkini tidak mengisi playbackError dan tidak menaikkan hitungan gagal', () async {
+      final logs = <String>[];
+      final origDebugPrint = debugPrint;
+      debugPrint = (String? message, {int? wrapWidth}) {
+        if (message != null) logs.add(message);
+      };
+      addTearDown(() {
+        debugPrint = origDebugPrint;
+      });
+
+      final trackingYt = TrackingYouTubeService(
+        onResolve: (videoId, clientStartIndex) async => AudioStreamResult(
+          url: Uri.parse('https://example.com/$videoId.m4a'),
+          headers: {'User-Agent': 'test'},
+          clientName: 'androidSdkless',
+          tag: 140,
+          totalBytes: 1024000,
+        ),
+      );
+      final mockAudioPlayer = MockAudioPlayer();
+      mockAudioPlayer.onSetAudioSource = (source) async {
+        throw Exception('Loading interrupted');
+      };
+
+      final player = AudioPlayerServiceImpl(
+        player: mockAudioPlayer,
+        audioHandler: SetelAudioHandler(),
+        youTubeService: trackingYt,
+        connectivity: FakeConnectivity([ConnectivityResult.wifi]),
+      );
+
+      PlayerState? lastState;
+      final sub = player.playerState.listen((s) => lastState = s);
+      addTearDown(sub.cancel);
+
+      await player.playQueue([songA, songB]);
+      await pumpEventQueue();
+      await Future.delayed(const Duration(milliseconds: 350));
+
+      // Diulang 1x diam-diam (total 2 panggilan setAudioSource), lalu menyerah diam-diam
+      expect(mockAudioPlayer.setAudioSourceCallCount, 2);
+      expect(mockAudioPlayer.stopCallCount, 0);
+      expect(lastState?.currentSong?.videoId, songA.videoId);
+      expect(lastState?.playbackError, isNull);
+      expect(player.playbackError, isNull);
+      expect(logs.any((l) => l.contains('gagal beruntun')), isFalse);
+
+      // Jaring pengaman classifyPlaybackError juga memetakan 'loading interrupted'
+      expect(
+        classifyPlaybackError(Exception('Loading interrupted')),
+        'Pemuatan dibatalkan, coba putar lagi.',
+      );
     });
   });
 }
